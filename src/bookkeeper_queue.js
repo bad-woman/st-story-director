@@ -1,10 +1,11 @@
 import { detectEcosystem } from './ecosystem_bridge.js';
-import { callStructuredSubagent, delay } from './llm_client.js';
+import { callStructuredSubagent, delay, describeRouteLabel } from './llm_client.js';
 import {
     getContext,
     getDetoxSummary,
     getSettings,
     isEffectiveEnabled,
+    recordBookkeeperTrace,
     saveChatStore,
     setDetoxSummary,
 } from './state.js';
@@ -78,7 +79,14 @@ function _isDetoxEligibleFloor(item) {
     return clean.length > 0;
 }
 
-function _collectUncachedFromActiveChat() {
+/**
+ * Scans the active chat for uncached older AI floors eligible for factual summarization.
+ * When `respectBatchStep` is true (automatic post-turn trigger), strictly aligns with
+ * `boundaryCount = Math.floor(rawCutoff / batchStep) * batchStep` so short chats never
+ * fire unnecessary background API calls before the replacement threshold is reached.
+ * @param {boolean} [respectBatchStep=true]
+ */
+function _collectUncachedFromActiveChat(respectBatchStep = true) {
     const ctx = getContext();
     const chat = ctx?.chat;
     if (!Array.isArray(chat) || chat.length === 0) {
@@ -98,7 +106,16 @@ function _collectUncachedFromActiveChat() {
         }
     }
 
-    const cutoff = Math.max(0, eligibleIndices.length - effectiveKeepRecent);
+    const rawCutoff = Math.max(0, eligibleIndices.length - effectiveKeepRecent);
+    const batchStep = Math.max(1, Number(settings.detoxBatchStep) || 5);
+    const cutoff = respectBatchStep
+        ? Math.floor(rawCutoff / batchStep) * batchStep
+        : rawCutoff;
+
+    if (cutoff <= 0) {
+        return [];
+    }
+
     const items = [];
     for (let k = 0; k < cutoff; k++) {
         const idx = eligibleIndices[k];
@@ -187,17 +204,23 @@ export function cancelBookkeeperRun(reason = 'preempted', clearQueue = false) {
 /**
  * Schedules a staggered post-turn background summary batch run, yielding 10s when
  * st-memory-enhancement step_by_step, qvink autoSummarize, or MVU is active (4s otherwise).
+ * Strictly respects `detoxBatchStep` replacement boundary — never fires on short chats when `boundaryCount === 0`.
  * @param {string} [reason]
  * @returns {boolean}
  */
-export function schedulePostTurnBookkeeping(reason = 'post_turn') {
+export function schedulePostTurnBookkeeping(reason = 'auto') {
     const settings = getSettings();
     if (!isEffectiveEnabled() || !settings.enableAsyncBookkeeper || !settings.enableContextDetox) {
         return false;
     }
 
+    const eco = detectEcosystem();
+    if (eco.amily2?.present && settings.autoYieldAmily2Detox) {
+        return false;
+    }
+
     if (_queue.size === 0) {
-        enqueueUncachedFloors(_collectUncachedFromActiveChat());
+        enqueueUncachedFloors(_collectUncachedFromActiveChat(true));
     }
     if (_queue.size === 0) {
         return false;
@@ -208,7 +231,6 @@ export function schedulePostTurnBookkeeping(reason = 'post_turn') {
         _settleTimer = null;
     }
 
-    const eco = detectEcosystem();
     const baseSettleMs =
         eco.stMemoryEnhancement.stepByStep || eco.qvinkMemory.autoSummarize || eco.mvu.present
             ? 10000
@@ -217,13 +239,14 @@ export function schedulePostTurnBookkeeping(reason = 'post_turn') {
         ? Math.min(60000, 8000 * Math.pow(2, _rateLimitBackoffStep - 1))
         : 0;
     const delayMs = baseSettleMs + backoffExtraMs;
+    const triggerLabel = reason && reason !== 'post_turn' ? String(reason) : 'auto';
 
     _settleTimer = setTimeout(() => {
         _settleTimer = null;
-        void drainBookkeeperQueue();
+        void drainBookkeeperQueue(undefined, triggerLabel);
     }, delayMs);
 
-    return Boolean(reason || true);
+    return true;
 }
 
 function _buildDetoxMessages(batch) {
@@ -248,12 +271,13 @@ function _buildDetoxMessages(batch) {
 }
 
 /**
- * Drains one batch (3-5 items) strictly at concurrency=1 with chatId mismatch protection
- * and silent 429/503 exponential backoff.
+ * Drains one batch (3-5 items) strictly at concurrency=1 with chatId mismatch protection,
+ * silent 429/503 exponential backoff, and persistent `last_bookkeeper_trace` recording.
  * @param {(info: { processed: number, remaining: number, status: string }) => void} [onProgress]
+ * @param {string} [trigger='auto']
  * @returns {Promise<{ processed: number, remaining: number, aborted?: boolean, rateLimited?: boolean, error?: string | null }>}
  */
-export async function drainBookkeeperQueue(onProgress) {
+export async function drainBookkeeperQueue(onProgress, trigger = 'auto') {
     if (_isDraining) {
         return { processed: 0, remaining: _queue.size, error: null };
     }
@@ -286,6 +310,28 @@ export async function drainBookkeeperQueue(onProgress) {
     _isDraining = true;
     const controller = new AbortController();
     _activeController = controller;
+    const startTime = Date.now();
+    const fallbackModelLabel = describeRouteLabel(
+        settings.bookkeeperProfile || 'inherit',
+        settings.bookkeeperModel || '',
+    );
+
+    const persistTrace = async ({ processed, modelLabel, durationMs, error }) => {
+        const liveChatId = getContext()?.chatId ?? null;
+        if (liveChatId !== capturedChatId) {
+            return;
+        }
+        recordBookkeeperTrace({
+            ts: Date.now(),
+            trigger,
+            processed,
+            remaining: _queue.size,
+            modelLabel: modelLabel || fallbackModelLabel,
+            durationMs,
+            error: error || null,
+        });
+        await saveChatStore();
+    };
 
     try {
         const res = await callStructuredSubagent({
@@ -302,6 +348,9 @@ export async function drainBookkeeperQueue(onProgress) {
             fallbackJsonSchemaName: 'detox_batch',
         });
 
+        const modelLabel = res.routeLabel || fallbackModelLabel;
+        const durationMs = res.durationMs || (Date.now() - startTime);
+
         if (controller.signal.aborted || res.error === 'aborted') {
             // Re-queue so a later idle window can finish cleanly.
             for (const item of batch) {
@@ -309,6 +358,7 @@ export async function drainBookkeeperQueue(onProgress) {
                     _queue.set(item.hash, item);
                 }
             }
+            await persistTrace({ processed: 0, modelLabel, durationMs, error: '已取消整理' });
             return { processed: 0, remaining: _queue.size, aborted: true, error: 'aborted' };
         }
 
@@ -321,14 +371,18 @@ export async function drainBookkeeperQueue(onProgress) {
                         _queue.set(item.hash, item);
                     }
                 }
+                const errMsg = res.error || '请求频率受限，已暂停整理';
+                await persistTrace({ processed: 0, modelLabel, durationMs, error: errMsg });
                 return {
                     processed: 0,
                     remaining: _queue.size,
                     rateLimited: true,
-                    error: res.error || '请求频率受限，已暂停整理',
+                    error: errMsg,
                 };
             }
-            return { processed: 0, remaining: _queue.size, error: res.error || '整理旧楼层失败' };
+            const errMsg = res.error || '整理旧楼层失败';
+            await persistTrace({ processed: 0, modelLabel, durationMs, error: errMsg });
+            return { processed: 0, remaining: _queue.size, error: errMsg };
         }
 
         // Strict chatId verification before mutating chatMetadata!
@@ -351,10 +405,8 @@ export async function drainBookkeeperQueue(onProgress) {
             saved++;
         }
 
-        if (saved > 0) {
-            await saveChatStore();
-        }
         _rateLimitBackoffStep = 0;
+        await persistTrace({ processed: saved, modelLabel, durationMs, error: null });
 
         onProgress?.({
             processed: saved,
@@ -372,8 +424,8 @@ export async function drainBookkeeperQueue(onProgress) {
 }
 
 /**
- * Manually scans the active chat for all uncached older AI floors and drains them
- * sequentially at concurrency=1 with progress callbacks.
+ * Manually scans the active chat for ALL uncached older AI floors (ignoring `detoxBatchStep` snapping)
+ * and drains them sequentially at concurrency=1 with progress callbacks.
  * Stops on the first failed batch and surfaces `error` so the UI can show the exact reason.
  * @param {(progress: { done: number, total: number, remaining: number, status: string, message?: string, error?: string | null }) => void} [onProgress]
  * @returns {Promise<{ done: number, total: number, aborted: boolean, rateLimited: boolean, error: string | null }>}
@@ -383,7 +435,7 @@ export async function runManualBackfill(onProgress) {
     const myGen = _cancelGeneration;
     _queue.clear();
 
-    const candidates = _collectUncachedFromActiveChat();
+    const candidates = _collectUncachedFromActiveChat(false);
     const total = enqueueUncachedFloors(candidates);
     if (total === 0) {
         onProgress?.({ done: 0, total: 0, remaining: 0, status: 'empty', message: '暂无需要整理的旧楼层' });
@@ -399,7 +451,7 @@ export async function runManualBackfill(onProgress) {
             onProgress?.({ done, total, remaining: _queue.size, status: 'aborted', message: '已取消整理' });
             return { done, total, aborted: true, rateLimited: false, error: null };
         }
-        const result = await drainBookkeeperQueue();
+        const result = await drainBookkeeperQueue(undefined, 'manual');
         done += result.processed || 0;
 
         if (result.aborted || _cancelGeneration !== myGen) {

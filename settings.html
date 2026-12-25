@@ -5,395 +5,521 @@
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
-            <div class="sd-intro">
-                在 AI 回复前帮它核对世界书和设定、让配角有自己的脾气、减少套路重复，还能把很早的旧楼层整理成简短笔记省字数（绝不改你的原聊天记录）。每个功能都可以单独开关。
-            </div>
-
+            <!-- 顶部总控条 -->
             <div class="sd-topbar">
                 <label class="checkbox_label" for="sd_enabled">
                     <input id="sd_enabled" type="checkbox" />
-                    <span>总开关：启用剧情导演助手</span>
+                    <span>开启助手</span>
                 </label>
-                <span id="sd_effective_badge" class="sd-badge sd-badge-ok">当前聊天：已开启</span>
-            </div>
-
-            <div class="sd-row">
-                <label for="sd_chat_override">当前聊天独立开关</label>
-                <select id="sd_chat_override" class="text_pole">
-                    <option value="default">跟随总开关</option>
-                    <option value="on">仅当前聊天开启</option>
-                    <option value="off">仅当前聊天关闭</option>
-                </select>
-            </div>
-
-            <!-- 第一屏核心：自定义 API 与模型选择 -->
-            <div class="sd-section sd-section-primary">
-                <div class="sd-section-head">
-                    <strong>自定义 API 接口（中转站 / 独立模型）</strong>
-                    <button id="sd_btn_add_api" type="button" class="menu_button sd-mini-btn sd-primary-btn">+ 添加自定义 API</button>
-                </div>
-
-                <div id="sd_api_list" class="sd-api-list"></div>
-
-                <div id="sd_api_form" class="sd-api-form" style="display:none;">
-                    <div id="sd_api_form_title" class="sd-form-title">添加自定义 API</div>
-                    <input id="sd_api_edit_id" type="hidden" value="" />
-
-                    <div class="sd-row">
-                        <label for="sd_api_name">接口名称</label>
-                        <input id="sd_api_name" type="text" class="text_pole" placeholder="例如：我的中转站 / DeepSeek / OpenRouter" />
-                    </div>
-
-                    <div class="sd-row">
-                        <label for="sd_api_url">API 地址</label>
-                        <input id="sd_api_url" type="text" class="text_pole" placeholder="https://api.example.com/v1" />
-                        <div class="sd-field-tip">支持 OpenAI 兼容接口，地址末尾带或不带 /v1 都会自动识别。</div>
-                    </div>
-
-                    <div class="sd-row">
-                        <label for="sd_api_key">API 密钥（本地反代可留空）</label>
-                        <div class="sd-password-wrap">
-                            <input id="sd_api_key" type="password" class="text_pole" autocomplete="off" placeholder="sk-...（无需密钥可留空）" />
-                            <button id="sd_api_key_toggle" type="button" class="menu_button sd-icon-btn" title="显示或隐藏密钥" aria-label="显示或隐藏密钥">
-                                <i class="fa-solid fa-eye"></i>
-                            </button>
-                        </div>
-                    </div>
-
-                    <div class="sd-inline-actions">
-                        <button id="sd_btn_fetch_api_models" type="button" class="menu_button sd-mini-btn">获取模型列表</button>
-                        <span id="sd_api_models_status" class="sd-status-text"></span>
-                    </div>
-
-                    <div class="sd-row">
-                        <label for="sd_api_default_model">默认模型（可点选已获取列表，也可直接手填）</label>
-                        <input id="sd_api_default_model" type="text" class="text_pole" list="sd_api_form_models_list" placeholder="点上方获取模型列表后可选，或直接输入模型名" />
-                        <datalist id="sd_api_form_models_list"></datalist>
-                        <select id="sd_api_default_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择默认模型"></select>
-                    </div>
-
-                    <div class="sd-form-actions">
-                        <button id="sd_btn_test_api" type="button" class="menu_button">测试连接</button>
-                        <button id="sd_btn_save_api" type="button" class="menu_button sd-primary-btn">保存接口</button>
-                        <button id="sd_btn_cancel_api" type="button" class="menu_button">取消</button>
-                    </div>
-
-                    <div id="sd_api_test_result" class="sd-status-box" style="display:none;"></div>
+                <div class="sd-topbar-right">
+                    <select id="sd_chat_override" class="text_pole sd-compact-select" aria-label="当前聊天独立开关">
+                        <option value="default">本聊天：跟随总开关</option>
+                        <option value="on">本聊天：强制开启</option>
+                        <option value="off">本聊天：强制关闭</option>
+                    </select>
+                    <span id="sd_effective_badge" class="sd-badge sd-badge-ok">当前聊天：已开启</span>
                 </div>
             </div>
 
-            <div class="sd-section sd-section-primary">
-                <div class="sd-section-head">
-                    <strong>三个后台助手的模型选择</strong>
-                </div>
-                <div class="sd-desc">不配置也能直接用（默认跟随酒馆当前接口）。如果想省钱或换更快的模型，可以分别挑选接口和模型。</div>
+            <!-- 4 标签页导航 -->
+            <div class="sd-tabs" role="tablist" aria-label="剧情导演助手分页">
+                <button id="sd_tab_btn_pipeline" type="button" class="sd-tab-btn sd-tab-active" role="tab" aria-selected="true" data-tab="pipeline">流水线</button>
+                <button id="sd_tab_btn_logs" type="button" class="sd-tab-btn" role="tab" aria-selected="false" data-tab="logs">运行记录</button>
+                <button id="sd_tab_btn_apis" type="button" class="sd-tab-btn" role="tab" aria-selected="false" data-tab="apis">API 管理</button>
+                <button id="sd_tab_btn_advanced" type="button" class="sd-tab-btn" role="tab" aria-selected="false" data-tab="advanced">兼容与高级</button>
+            </div>
 
-                <div class="sd-role-list">
-                    <div class="sd-role-card">
-                        <div class="sd-role-header">
-                            <strong>1. 剧情策划</strong>
-                            <span class="sd-role-sub">回复前查世界书与设定，不写正文</span>
-                        </div>
+            <!-- ==================== Tab 1：流水线 ==================== -->
+            <div id="sd_tab_panel_pipeline" class="sd-tab-panel" data-tab-panel="pipeline">
+                <!-- 顶部微型横向流程图 -->
+                <div id="sd_flow_bar" class="sd-flow-bar" aria-label="每轮执行顺序预览"></div>
+
+                <!-- 可收起的一句话搭配建议 -->
+                <div id="sd_rec_tip" class="sd-rec-tip">
+                    <span class="sd-rec-tip-text">推荐分工：第 1 步导演用擅长推理的大模型（如 4c），第 2 步角色演练与第 3 步正文用文风松弛的模型（如 4a）；第 4 步仅长对话需要，平时可关。</span>
+                    <button id="sd_btn_hide_rec_tip" type="button" class="sd-rec-close" title="不再显示此建议" aria-label="关闭建议">✕</button>
+                </div>
+
+                <!-- 阶段一：点击发送后，写正文前 -->
+                <div class="sd-stage-divider">
+                    <span>阶段一 · 点击发送后，写正文前</span>
+                </div>
+
+                <!-- 步骤 1：导演定大纲与查设定 -->
+                <div id="sd_step1_card" class="sd-step-card">
+                    <div class="sd-step-head">
+                        <label class="checkbox_label sd-step-title" for="sd_enable_role1">
+                            <input id="sd_enable_role1" type="checkbox" />
+                            <strong>步骤 1 · 导演定大纲与查设定</strong>
+                        </label>
+                        <span class="sd-step-badge sd-step-badge-pre">写前第 1 步</span>
+                    </div>
+                    <div class="sd-desc">查世界书、角色设定与记忆表，给出本轮剧情走向和冲突要点，不写正文。</div>
+
+                    <div id="sd_step1_body" class="sd-step-body">
                         <div class="sd-row">
-                            <label for="sd_director_profile">接口来源</label>
+                            <label for="sd_director_mode">触发方式</label>
+                            <select id="sd_director_mode" class="text_pole">
+                                <option value="always">每轮必执行（推荐）</option>
+                                <option value="auto">仅关键回合介入（省流）</option>
+                            </select>
+                        </div>
+
+                        <div class="sd-row">
+                            <div class="sd-label-row">
+                                <label for="sd_director_profile">接口来源</label>
+                                <button id="sd_btn_goto_api_director" type="button" class="sd-link-btn">去 API 管理添加接口</button>
+                            </div>
                             <select id="sd_director_profile" class="text_pole"></select>
                         </div>
+
                         <div class="sd-row">
                             <label for="sd_director_model">使用模型</label>
                             <div class="sd-model-input-row">
-                                <input id="sd_director_model" type="text" class="text_pole" list="sd_director_models_list" placeholder="留空=跟酒馆当前模型相同；也可填其他模型名（同中转站直接切模型）" />
+                                <input id="sd_director_model" type="text" class="text_pole" list="sd_director_models_list" placeholder="留空=跟酒馆当前模型相同；也可填其他模型名" />
                                 <datalist id="sd_director_models_list"></datalist>
                                 <button id="sd_btn_fetch_director_models" type="button" class="menu_button sd-mini-btn" style="display:none;">拉取模型</button>
                                 <button id="sd_btn_test_director" type="button" class="menu_button sd-mini-btn">测试</button>
                             </div>
-                            <select id="sd_director_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择剧情策划模型"></select>
+                            <select id="sd_director_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择第 1 步导演模型"></select>
                         </div>
                         <div id="sd_director_test_status" class="sd-inline-status" style="display:none;"></div>
-                    </div>
 
-                    <div class="sd-role-card">
-                        <div class="sd-role-header">
-                            <strong>2. 配角扮演</strong>
-                            <span class="sd-role-sub">模拟配角自己的真实反应</span>
-                        </div>
+                        <details class="sd-advanced">
+                            <summary>更多设置</summary>
+                            <div class="sd-advanced-body">
+                                <div class="sd-grid-2">
+                                    <div class="sd-field">
+                                        <label for="sd_director_effort">思考深度</label>
+                                        <select id="sd_director_effort" class="text_pole">
+                                            <option value="">自动不指定（最兼容）</option>
+                                            <option value="minimal">极低</option>
+                                            <option value="low">低</option>
+                                            <option value="medium">中</option>
+                                        </select>
+                                    </div>
+                                    <div class="sd-field">
+                                        <label for="sd_posture">介入倾向</label>
+                                        <select id="sd_posture" class="text_pole">
+                                            <option value="conservative">省流 · 关键时刻才出手</option>
+                                            <option value="balanced">均衡 · 推荐</option>
+                                            <option value="active">积极 · 经常给建议</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <div class="sd-checkbox-grid">
+                                    <label class="checkbox_label" for="sd_scan_wi">
+                                        <input id="sd_scan_wi" type="checkbox" />
+                                        <span>扫描未触发的世界书条目（找回没被关键词触发的设定）</span>
+                                    </label>
+                                </div>
+                                <div class="sd-row">
+                                    <label for="sd_max_brief_chars">剧本备忘字数上限</label>
+                                    <input id="sd_max_brief_chars" type="number" min="400" max="8000" step="100" class="text_pole" />
+                                </div>
+                            </div>
+                        </details>
+                    </div>
+                </div>
+
+                <!-- 步骤 2：角色独立反应演练 -->
+                <div id="sd_step2_card" class="sd-step-card">
+                    <div class="sd-step-head">
+                        <label class="checkbox_label sd-step-title" for="sd_enable_npc">
+                            <input id="sd_enable_npc" type="checkbox" />
+                            <strong>步骤 2 · 角色独立反应演练</strong>
+                        </label>
+                        <span class="sd-step-badge sd-step-badge-pre">写前第 2 步</span>
+                    </div>
+                    <div class="sd-desc">让出场角色只按自己知道的事说出第一冲动，防止全员顺从或互相读心。</div>
+
+                    <div id="sd_step2_body" class="sd-step-body">
                         <div class="sd-row">
-                            <label for="sd_npc_profile">接口来源</label>
+                            <label for="sd_npc_mode">触发方式</label>
+                            <select id="sd_npc_mode" class="text_pole">
+                                <option value="always">每轮必执行（推荐，导演未点名时自动选角色）</option>
+                                <option value="director_only">仅由第 1 步导演按需召唤</option>
+                            </select>
+                        </div>
+
+                        <div class="sd-row">
+                            <div class="sd-label-row">
+                                <label for="sd_npc_profile">接口来源</label>
+                                <button id="sd_btn_goto_api_npc" type="button" class="sd-link-btn">去 API 管理添加接口</button>
+                            </div>
                             <select id="sd_npc_profile" class="text_pole"></select>
                         </div>
+
                         <div class="sd-row">
                             <label for="sd_npc_model">使用模型</label>
                             <div class="sd-model-input-row">
-                                <input id="sd_npc_model" type="text" class="text_pole" list="sd_npc_models_list" placeholder="留空=跟酒馆当前模型相同；也可填其他模型名（同中转站直接切模型）" />
+                                <input id="sd_npc_model" type="text" class="text_pole" list="sd_npc_models_list" placeholder="留空=跟酒馆当前模型相同；也可填其他模型名" />
                                 <datalist id="sd_npc_models_list"></datalist>
                                 <button id="sd_btn_fetch_npc_models" type="button" class="menu_button sd-mini-btn" style="display:none;">拉取模型</button>
                                 <button id="sd_btn_test_npc" type="button" class="menu_button sd-mini-btn">测试</button>
                             </div>
-                            <select id="sd_npc_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择配角扮演模型"></select>
+                            <select id="sd_npc_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择第 2 步角色演练模型"></select>
                         </div>
                         <div id="sd_npc_test_status" class="sd-inline-status" style="display:none;"></div>
+
+                        <div class="sd-grid-2">
+                            <div class="sd-field">
+                                <label for="sd_max_npc">每轮最多几个角色（1-3）</label>
+                                <input id="sd_max_npc" type="number" min="1" max="3" step="1" class="text_pole" />
+                            </div>
+                            <div class="sd-field">
+                                <label for="sd_npc_roster_hint">指定角色名（可选）</label>
+                                <input id="sd_npc_roster_hint" type="text" class="text_pole" placeholder="留空自动识别；多个用逗号隔开" />
+                            </div>
+                        </div>
+
+                        <details class="sd-advanced">
+                            <summary>更多设置</summary>
+                            <div class="sd-advanced-body">
+                                <div class="sd-grid-2">
+                                    <div class="sd-field">
+                                        <label for="sd_npc_effort">思考深度</label>
+                                        <select id="sd_npc_effort" class="text_pole">
+                                            <option value="">自动不指定（最兼容）</option>
+                                            <option value="minimal">极低</option>
+                                            <option value="low">低</option>
+                                            <option value="medium">中</option>
+                                        </select>
+                                    </div>
+                                    <div class="sd-field">
+                                        <label for="sd_max_concurrency">同时请求上限（1-4）</label>
+                                        <input id="sd_max_concurrency" type="number" min="1" max="4" step="1" class="text_pole" />
+                                    </div>
+                                </div>
+                                <div class="sd-field-tip">单账号或低并发接口建议将同时请求上限设为 1，不容易触发限流。</div>
+                            </div>
+                        </details>
+                    </div>
+                </div>
+
+                <!-- 本地附带：防套路与换节奏 -->
+                <div id="sd_cadence_card" class="sd-step-card sd-step-card-local">
+                    <div class="sd-step-head">
+                        <label class="checkbox_label sd-step-title" for="sd_enable_cadence">
+                            <input id="sd_enable_cadence" type="checkbox" />
+                            <strong>防套路与换节奏</strong>
+                        </label>
+                        <span class="sd-step-badge sd-step-badge-free">写前 · 本地免费</span>
+                    </div>
+                    <div class="sd-desc">本地 0ms 检查连续抒情尾、连续反问、长篇不说话等套路，不调用 API、不花额度。</div>
+                    <div id="sd_cadence_body" class="sd-step-body">
+                        <details class="sd-advanced">
+                            <summary>更多设置</summary>
+                            <div class="sd-advanced-body">
+                                <div class="sd-row">
+                                    <label for="sd_cadence_window">观察最近几轮回复</label>
+                                    <input id="sd_cadence_window" type="number" min="2" max="10" step="1" class="text_pole" />
+                                </div>
+                            </div>
+                        </details>
+                    </div>
+                </div>
+
+                <!-- 阶段二：汇总写正文 -->
+                <div class="sd-stage-divider">
+                    <span>阶段二 · 汇总写正文</span>
+                </div>
+
+                <!-- 步骤 3：主笔写正文 -->
+                <div class="sd-step-card sd-step-card-main">
+                    <div class="sd-step-head">
+                        <strong class="sd-step-title">步骤 3 · 主笔写正文</strong>
+                        <span class="sd-step-badge sd-step-badge-main">正文主流程</span>
+                    </div>
+                    <div class="sd-main-model-line">
+                        当前酒馆主模型：<strong id="sd_main_model_name">跟随酒馆当前模型</strong>
+                    </div>
+                    <div class="sd-desc">第 1、2 步整理好的剧本备忘会自动送给主笔参考，再按酒馆正常流程生成正文。</div>
+
+                    <div class="sd-checkbox-grid">
+                        <label class="checkbox_label" for="sd_review_before_write">
+                            <input id="sd_review_before_write" type="checkbox" />
+                            <span>开写前弹窗让我先审核/修改剧本备忘</span>
+                        </label>
+                        <label class="checkbox_label" for="sd_enable_role2">
+                            <input id="sd_enable_role2" type="checkbox" />
+                            <span>发正文时临时换成其他模型或思考深度（只影响当次发送，不改酒馆全局）</span>
+                        </label>
                     </div>
 
-                    <div class="sd-role-card">
-                        <div class="sd-role-header">
-                            <strong>3. 前情整理</strong>
-                            <span class="sd-role-sub">后台把旧楼层压成事件笔记（推荐快且便宜的模型）</span>
-                        </div>
+                    <div id="sd_role2_body" class="sd-subpanel" style="display:none;">
                         <div class="sd-row">
-                            <label for="sd_bookkeeper_profile">接口来源</label>
+                            <label for="sd_role2_model">临时正文模型名（填多个并用英文逗号隔开可轮换，留空不改）</label>
+                            <input id="sd_role2_model" type="text" class="text_pole" placeholder="例：gemini-4-argon 或 model-a,model-b" />
+                        </div>
+                        <div class="sd-grid-2">
+                            <div class="sd-field">
+                                <label for="sd_role2_rotate">每几轮自动轮换（0=一直用第一个）</label>
+                                <input id="sd_role2_rotate" type="number" min="0" max="100" step="1" class="text_pole" />
+                            </div>
+                            <div class="sd-field">
+                                <label for="sd_role2_effort">临时思考深度</label>
+                                <select id="sd_role2_effort" class="text_pole">
+                                    <option value="">不修改（跟随酒馆原设置）</option>
+                                    <option value="minimal">极低</option>
+                                    <option value="low">低</option>
+                                    <option value="medium">中</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 阶段三：正文写完后（长对话可选） -->
+                <div class="sd-stage-divider">
+                    <span>阶段三 · 正文写完后（长对话可选）</span>
+                </div>
+
+                <!-- 步骤 4：后台整理旧楼笔记 -->
+                <div id="sd_step4_card" class="sd-step-card sd-step-card-post">
+                    <div class="sd-step-head">
+                        <label class="checkbox_label sd-step-title" for="sd_enable_detox">
+                            <input id="sd_enable_detox" type="checkbox" />
+                            <strong>步骤 4 · 后台整理旧楼笔记</strong>
+                        </label>
+                        <span class="sd-step-badge sd-step-badge-post">写完后后台运行 · 默认关闭</span>
+                    </div>
+                    <div class="sd-desc">正文写完后悄悄把很久以前的旧回复压成纯事件笔记，专门留给下一轮发给主笔替掉老套旧文风，绝不改原聊天记录。</div>
+
+                    <div id="sd_step4_body" class="sd-step-body">
+                        <div class="sd-row">
+                            <div class="sd-label-row">
+                                <label for="sd_bookkeeper_profile">接口来源</label>
+                                <button id="sd_btn_goto_api_bookkeeper" type="button" class="sd-link-btn">去 API 管理添加接口</button>
+                            </div>
                             <select id="sd_bookkeeper_profile" class="text_pole"></select>
                         </div>
+
                         <div class="sd-row">
-                            <label for="sd_bookkeeper_model">使用模型</label>
+                            <label for="sd_bookkeeper_model">使用模型（推荐快且便宜的轻量模型）</label>
                             <div class="sd-model-input-row">
-                                <input id="sd_bookkeeper_model" type="text" class="text_pole" list="sd_bookkeeper_models_list" placeholder="留空=跟酒馆当前模型相同；也可填其他模型名（同中转站直接切模型）" />
+                                <input id="sd_bookkeeper_model" type="text" class="text_pole" list="sd_bookkeeper_models_list" placeholder="留空=跟酒馆当前模型相同；也可填其他模型名" />
                                 <datalist id="sd_bookkeeper_models_list"></datalist>
                                 <button id="sd_btn_fetch_bookkeeper_models" type="button" class="menu_button sd-mini-btn" style="display:none;">拉取模型</button>
                                 <button id="sd_btn_test_bookkeeper" type="button" class="menu_button sd-mini-btn">测试</button>
                             </div>
-                            <select id="sd_bookkeeper_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择前情整理模型"></select>
+                            <select id="sd_bookkeeper_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择第 4 步前情整理模型"></select>
                         </div>
                         <div id="sd_bookkeeper_test_status" class="sd-inline-status" style="display:none;"></div>
-                    </div>
-                </div>
-            </div>
 
-            <!-- 功能 1：剧情策划 -->
-            <div class="sd-section">
-                <div class="sd-section-head">
-                    <strong>功能 1：剧情策划（回复前查设定、理清后果）</strong>
-                </div>
-                <label class="checkbox_label" for="sd_enable_role1">
-                    <input id="sd_enable_role1" type="checkbox" />
-                    <span>开启剧情策划</span>
-                </label>
-                <div class="sd-desc">在 AI 开写正文前，先帮忙核对角色设定、世界书和前文伏笔，理清当下后果，不替 AI 写正文。</div>
-
-                <div class="sd-grid-2">
-                    <div class="sd-field">
-                        <label for="sd_posture">介入频率</label>
-                        <select id="sd_posture" class="text_pole">
-                            <option value="conservative">省流 · 关键时刻才出手</option>
-                            <option value="balanced">均衡 · 推荐</option>
-                            <option value="active">积极 · 经常给建议</option>
-                        </select>
-                    </div>
-                    <div class="sd-field">
-                        <label for="sd_director_effort">思考深度</label>
-                        <select id="sd_director_effort" class="text_pole">
-                            <option value="">自动不指定（最兼容）</option>
-                            <option value="minimal">极低</option>
-                            <option value="low">低</option>
-                            <option value="medium">中</option>
-                        </select>
-                    </div>
-                </div>
-
-                <div class="sd-checkbox-grid">
-                    <label class="checkbox_label" for="sd_review_before_write">
-                        <input id="sd_review_before_write" type="checkbox" />
-                        <span>开写前弹窗让我审核修改建议</span>
-                    </label>
-                </div>
-
-                <details class="sd-advanced">
-                    <summary>更多设置</summary>
-                    <div class="sd-advanced-body">
-                        <label class="checkbox_label" for="sd_scan_wi">
-                            <input id="sd_scan_wi" type="checkbox" />
-                            <span>扫描未触发的世界书条目（帮忙找回没被关键词触发的设定）</span>
-                        </label>
                         <div class="sd-row">
-                            <label for="sd_max_brief_chars">剧情建议字数上限</label>
-                            <input id="sd_max_brief_chars" type="number" min="400" max="8000" step="100" class="text_pole" />
+                            <label for="sd_detox_keep">最近几楼保留原文不动</label>
+                            <input id="sd_detox_keep" type="number" min="1" max="30" step="1" class="text_pole" />
                         </div>
-                    </div>
-                </details>
-            </div>
 
-            <!-- 功能 2：配角自由发挥 -->
-            <div class="sd-section">
-                <div class="sd-section-head">
-                    <strong>功能 2：配角自由发挥（多人场景让配角有主见）</strong>
-                </div>
-                <label class="checkbox_label" for="sd_enable_npc">
-                    <input id="sd_enable_npc" type="checkbox" />
-                    <span>开启配角自由发挥</span>
-                </label>
-                <div class="sd-desc">在多人对手戏或信息不对称的场景里，让配角只按自己知道的事表态，避免全员“互相读心”或过于顺从。</div>
-
-                <div class="sd-grid-2">
-                    <div class="sd-field">
-                        <label for="sd_max_npc">每轮最多模拟几个配角（1-3）</label>
-                        <input id="sd_max_npc" type="number" min="1" max="3" step="1" class="text_pole" />
-                    </div>
-                    <div class="sd-field">
-                        <label for="sd_npc_effort">思考深度</label>
-                        <select id="sd_npc_effort" class="text_pole">
-                            <option value="">自动不指定（最兼容）</option>
-                            <option value="minimal">极低</option>
-                            <option value="low">低</option>
-                            <option value="medium">中</option>
-                        </select>
-                    </div>
-                </div>
-
-                <details class="sd-advanced">
-                    <summary>更多设置</summary>
-                    <div class="sd-advanced-body">
-                        <div class="sd-row">
-                            <label for="sd_max_concurrency">同时请求上限（1-4）</label>
-                            <input id="sd_max_concurrency" type="number" min="1" max="4" step="1" class="text_pole" />
-                            <div class="sd-field-tip">单账号或低并发接口建议选 1，避免请求太快报错。</div>
-                        </div>
-                    </div>
-                </details>
-            </div>
-
-            <!-- 功能 3：防套路与换节奏 -->
-            <div class="sd-section">
-                <div class="sd-section-head">
-                    <strong>功能 3：防套路与换节奏（本地自动检测，不花钱）</strong>
-                </div>
-                <label class="checkbox_label" for="sd_enable_cadence">
-                    <input id="sd_enable_cadence" type="checkbox" />
-                    <span>开启防套路与换节奏</span>
-                </label>
-                <div class="sd-desc">自动发现连续抒情结尾、连续反问、长篇不说话等套路，本地零花费给下一轮换节奏提示。</div>
-
-                <details class="sd-advanced">
-                    <summary>更多设置</summary>
-                    <div class="sd-advanced-body">
-                        <div class="sd-row">
-                            <label for="sd_cadence_window">观察最近几轮回复</label>
-                            <input id="sd_cadence_window" type="number" min="2" max="10" step="1" class="text_pole" />
-                        </div>
-                    </div>
-                </details>
-            </div>
-
-            <!-- 功能 4：旧剧情精简 -->
-            <div class="sd-section">
-                <div class="sd-section-head">
-                    <strong>功能 4：旧剧情精简（旧楼变事件笔记，省字数防复读，不改原记录）</strong>
-                </div>
-                <label class="checkbox_label" for="sd_enable_detox">
-                    <input id="sd_enable_detox" type="checkbox" />
-                    <span>开启旧剧情精简</span>
-                </label>
-                <div class="sd-desc">发给 AI 时把较早的旧回复临时替换成简短事件笔记，既省字数又减少复读，绝不改动你的原始聊天记录。</div>
-
-                <div class="sd-row">
-                    <label for="sd_detox_keep">最近几楼保留原文不动</label>
-                    <input id="sd_detox_keep" type="number" min="1" max="30" step="1" class="text_pole" />
-                </div>
-
-                <div class="sd-checkbox-grid">
-                    <label class="checkbox_label" for="sd_enable_bookkeeper">
-                        <input id="sd_enable_bookkeeper" type="checkbox" />
-                        <span>后台自动整理旧楼层（你发消息时会自动暂停让路）</span>
-                    </label>
-                </div>
-
-                <div class="sd-detox-actions">
-                    <button id="sd_btn_backfill" type="button" class="menu_button">立即整理旧楼</button>
-                    <button id="sd_btn_cancel_backfill" type="button" class="menu_button" style="display:none;">取消</button>
-                    <button id="sd_btn_clear_detox" type="button" class="menu_button">清空整理缓存</button>
-                </div>
-                <div id="sd_detox_cache_count" class="sd-hint">当前聊天已整理 0 条旧楼笔记</div>
-                <div id="sd_backfill_progress" class="sd-hint"></div>
-
-                <details class="sd-advanced">
-                    <summary>更多设置</summary>
-                    <div class="sd-advanced-body">
-                        <div class="sd-grid-2">
-                            <div class="sd-field">
-                                <label for="sd_detox_step">每隔几楼更新一次（更省缓存）</label>
-                                <input id="sd_detox_step" type="number" min="1" max="20" step="1" class="text_pole" />
-                            </div>
-                            <div class="sd-field">
-                                <label for="sd_bookkeeper_batch">每次合并整理楼数</label>
-                                <input id="sd_bookkeeper_batch" type="number" min="1" max="10" step="1" class="text_pole" />
-                            </div>
-                        </div>
-                        <div class="sd-row">
-                            <label for="sd_bookkeeper_effort">整理助手思考深度</label>
-                            <select id="sd_bookkeeper_effort" class="text_pole">
-                                <option value="">自动不指定（最兼容）</option>
-                                <option value="minimal">极低</option>
-                                <option value="low">低</option>
-                                <option value="medium">中</option>
-                            </select>
-                        </div>
                         <div class="sd-checkbox-grid">
-                            <label class="checkbox_label" for="sd_protect_wi_depth">
-                                <input id="sd_protect_wi_depth" type="checkbox" />
-                                <span>保护世界书扫描范围内的原文不被精简</span>
-                            </label>
-                            <label class="checkbox_label" for="sd_reuse_qvink">
-                                <input id="sd_reuse_qvink" type="checkbox" />
-                                <span>复用 qvink_memory 已有摘要（不重复调用模型）</span>
+                            <label class="checkbox_label" for="sd_enable_bookkeeper">
+                                <input id="sd_enable_bookkeeper" type="checkbox" />
+                                <span>每轮写完后自动在后台整理（不勾则只手动点下方按钮）</span>
                             </label>
                         </div>
-                    </div>
-                </details>
-            </div>
 
-            <!-- 折叠高级区（默认收起） -->
-            <details class="sd-advanced-section">
-                <summary>高级：正文写作模型临时微调（可选）</summary>
-                <div class="sd-advanced-section-body">
-                    <div class="sd-desc">只对发送的那一轮生效，不会改动你的酒馆全局模型设置。平时不需要可以保持关闭。</div>
-                    <label class="checkbox_label" for="sd_enable_role2">
-                        <input id="sd_enable_role2" type="checkbox" />
-                        <span>开启正文模型/思考深度临时微调</span>
-                    </label>
-                    <div class="sd-row">
-                        <label for="sd_role2_model">临时正文模型名（填多个并用英文逗号隔开可轮换，留空不改）</label>
-                        <input id="sd_role2_model" type="text" class="text_pole" placeholder="例：deepseek-chat 或 model-a,model-b" />
-                    </div>
-                    <div class="sd-grid-2">
-                        <div class="sd-field">
-                            <label for="sd_role2_rotate">每几轮自动轮换（0=一直用第一个）</label>
-                            <input id="sd_role2_rotate" type="number" min="0" max="100" step="1" class="text_pole" />
+                        <div class="sd-detox-actions">
+                            <button id="sd_btn_backfill" type="button" class="menu_button sd-mini-btn">立即整理旧楼</button>
+                            <button id="sd_btn_cancel_backfill" type="button" class="menu_button sd-mini-btn" style="display:none;">取消</button>
+                            <button id="sd_btn_view_notes" type="button" class="menu_button sd-mini-btn">查看已整理笔记</button>
+                            <button id="sd_btn_clear_detox" type="button" class="menu_button sd-mini-btn">清空缓存</button>
                         </div>
-                        <div class="sd-field">
-                            <label for="sd_role2_effort">正文思考深度微调</label>
-                            <select id="sd_role2_effort" class="text_pole">
-                                <option value="">不修改（跟随酒馆原设置）</option>
-                                <option value="minimal">极低</option>
-                                <option value="low">低</option>
-                                <option value="medium">中</option>
-                            </select>
-                        </div>
+                        <div id="sd_detox_cache_count" class="sd-hint">当前聊天已整理 0 条旧楼笔记</div>
+                        <div id="sd_backfill_progress" class="sd-hint"></div>
+
+                        <details class="sd-advanced">
+                            <summary>更多设置</summary>
+                            <div class="sd-advanced-body">
+                                <div class="sd-grid-2">
+                                    <div class="sd-field">
+                                        <label for="sd_detox_step">更新间隔楼数（更省缓存）</label>
+                                        <input id="sd_detox_step" type="number" min="1" max="20" step="1" class="text_pole" />
+                                    </div>
+                                    <div class="sd-field">
+                                        <label for="sd_bookkeeper_batch">单批合并整理楼数</label>
+                                        <input id="sd_bookkeeper_batch" type="number" min="1" max="10" step="1" class="text_pole" />
+                                    </div>
+                                </div>
+                                <div class="sd-row">
+                                    <label for="sd_bookkeeper_effort">整理助手思考深度</label>
+                                    <select id="sd_bookkeeper_effort" class="text_pole">
+                                        <option value="">自动不指定（最兼容）</option>
+                                        <option value="minimal">极低</option>
+                                        <option value="low">低</option>
+                                        <option value="medium">中</option>
+                                    </select>
+                                </div>
+                                <div class="sd-checkbox-grid">
+                                    <label class="checkbox_label" for="sd_protect_wi_depth">
+                                        <input id="sd_protect_wi_depth" type="checkbox" />
+                                        <span>保护世界书扫描范围内的原文不被精简</span>
+                                    </label>
+                                    <label class="checkbox_label" for="sd_reuse_qvink">
+                                        <input id="sd_reuse_qvink" type="checkbox" />
+                                        <span>复用 qvink_memory 已有摘要（不重复调用）</span>
+                                    </label>
+                                </div>
+                            </div>
+                        </details>
                     </div>
                 </div>
-            </details>
 
-            <details class="sd-advanced-section">
-                <summary>高级：其他插件兼容与虚构创作说明</summary>
-                <div class="sd-advanced-section-body">
+                <!-- 底部显眼试跑按钮 -->
+                <div class="sd-drytest-bar">
+                    <button id="sd_btn_dry_test" type="button" class="menu_button sd-drytest-btn">试跑写前步骤（不发消息，立即查看实际产出）</button>
+                    <div id="sd_dry_test_status" class="sd-inline-status" style="display:none;"></div>
+                </div>
+            </div>
+
+            <!-- ==================== Tab 2：运行记录 ==================== -->
+            <div id="sd_tab_panel_logs" class="sd-tab-panel" data-tab-panel="logs" style="display:none;">
+                <div class="sd-section">
                     <div class="sd-section-head">
-                        <strong>已检测到的其他插件</strong>
+                        <strong>最近运行监控（最多保存 5 轮）</strong>
+                        <div class="sd-btn-group">
+                            <button id="sd_btn_run_dry_from_logs" type="button" class="menu_button sd-mini-btn sd-primary-btn">试跑写前步骤</button>
+                            <button id="sd_btn_refresh_logs" type="button" class="menu_button sd-mini-btn">刷新</button>
+                        </div>
+                    </div>
+
+                    <div class="sd-row">
+                        <label for="sd_log_selector">选择查看的轮次</label>
+                        <select id="sd_log_selector" class="text_pole"></select>
+                    </div>
+
+                    <div id="sd_log_detail" class="sd-log-detail"></div>
+                </div>
+
+                <div class="sd-section">
+                    <div class="sd-section-head">
+                        <strong>④ 写后旧楼整理记录与已整理笔记</strong>
+                    </div>
+                    <div id="sd_bookkeeper_log_box" class="sd-bookkeeper-log"></div>
+
+                    <details id="sd_notes_details" class="sd-advanced">
+                        <summary id="sd_notes_summary">查看已整理的旧楼笔记（0 条）</summary>
+                        <div id="sd_notes_list" class="sd-notes-list"></div>
+                    </details>
+                </div>
+            </div>
+
+            <!-- ==================== Tab 3：API 管理 ==================== -->
+            <div id="sd_tab_panel_apis" class="sd-tab-panel" data-tab-panel="apis" style="display:none;">
+                <div class="sd-section sd-section-primary">
+                    <div class="sd-section-head">
+                        <strong>自定义 API 接口（中转站 / 独立模型）</strong>
+                        <button id="sd_btn_add_api" type="button" class="menu_button sd-mini-btn sd-primary-btn">+ 添加自定义 API</button>
+                    </div>
+                    <div class="sd-desc">在这里添加 OpenAI 兼容接口（中转站 / DeepSeek / OpenRouter / 本地反代），保存后切回「流水线」即可给第 1、2、4 步分别选择模型。</div>
+
+                    <div id="sd_api_list" class="sd-api-list"></div>
+
+                    <div id="sd_api_form" class="sd-api-form" style="display:none;">
+                        <div id="sd_api_form_title" class="sd-form-title">添加自定义 API</div>
+                        <input id="sd_api_edit_id" type="hidden" value="" />
+
+                        <div class="sd-row">
+                            <label for="sd_api_name">接口名称</label>
+                            <input id="sd_api_name" type="text" class="text_pole" placeholder="例如：我的中转站 / DeepSeek / OpenRouter" />
+                        </div>
+
+                        <div class="sd-row">
+                            <label for="sd_api_url">API 地址</label>
+                            <input id="sd_api_url" type="text" class="text_pole" placeholder="https://api.example.com/v1" />
+                            <div class="sd-field-tip">支持 OpenAI 兼容接口，地址末尾带或不带 /v1 都会自动识别。</div>
+                        </div>
+
+                        <div class="sd-row">
+                            <label for="sd_api_key">API 密钥（本地反代可留空）</label>
+                            <div class="sd-password-wrap">
+                                <input id="sd_api_key" type="password" class="text_pole" autocomplete="off" placeholder="sk-...（无需密钥可留空）" />
+                                <button id="sd_api_key_toggle" type="button" class="menu_button sd-icon-btn" title="显示或隐藏密钥" aria-label="显示或隐藏密钥">
+                                    <i class="fa-solid fa-eye"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="sd-inline-actions">
+                            <button id="sd_btn_fetch_api_models" type="button" class="menu_button sd-mini-btn">获取模型列表</button>
+                            <span id="sd_api_models_status" class="sd-status-text"></span>
+                        </div>
+
+                        <div class="sd-row">
+                            <label for="sd_api_default_model">默认模型（可点选已获取列表，也可直接手填）</label>
+                            <input id="sd_api_default_model" type="text" class="text_pole" list="sd_api_form_models_list" placeholder="点上方获取模型列表后可选，或直接输入模型名" />
+                            <datalist id="sd_api_form_models_list"></datalist>
+                            <select id="sd_api_default_model_select" class="text_pole sd-model-dropdown" style="display:none;" aria-label="快速选择默认模型"></select>
+                        </div>
+
+                        <div class="sd-form-actions">
+                            <button id="sd_btn_test_api" type="button" class="menu_button">测试连接</button>
+                            <button id="sd_btn_save_api" type="button" class="menu_button sd-primary-btn">保存接口</button>
+                            <button id="sd_btn_cancel_api" type="button" class="menu_button">取消</button>
+                        </div>
+
+                        <div id="sd_api_test_result" class="sd-status-box" style="display:none;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ==================== Tab 4：兼容与高级 ==================== -->
+            <div id="sd_tab_panel_advanced" class="sd-tab-panel" data-tab-panel="advanced" style="display:none;">
+                <div class="sd-section">
+                    <div class="sd-section-head">
+                        <strong>注入兼容模式（针对部分类酒馆 / 特殊预设）</strong>
+                    </div>
+                    <label class="checkbox_label" for="sd_direct_core_inject">
+                        <input id="sd_direct_core_inject" type="checkbox" />
+                        <span>开启类酒馆直插兼容模式（直接插入发给主笔的临时消息副本，绝不改原聊天记录）</span>
+                    </label>
+                    <div class="sd-desc">普通 SillyTavern 默认关闭即可（插件会自动双保险检测并兜底补插）。如果「运行记录」提示未确认送达主笔请求，打开此开关即可解决。</div>
+                </div>
+
+                <div class="sd-section">
+                    <div class="sd-section-head">
+                        <strong>其他插件兼容与避让检测</strong>
                         <button id="sd_btn_refresh_eco" type="button" class="menu_button sd-mini-btn">重新检测</button>
                     </div>
                     <div id="sd_eco_badges" class="sd-badges"></div>
                     <div class="sd-checkbox-grid">
                         <label class="checkbox_label" for="sd_yield_stepped">
                             <input id="sd_yield_stepped" type="checkbox" />
-                            <span>检测到 Stepped Thinking 开启时，自动暂停本插件的剧情策划</span>
+                            <span>检测到 Stepped Thinking 开启时，自动暂停第 1 步导演策划</span>
                         </label>
                         <label class="checkbox_label" for="sd_yield_amily2">
                             <input id="sd_yield_amily2" type="checkbox" />
-                            <span>检测到 Amily2 插件时，自动暂停旧剧情精简（避免功能重叠）</span>
+                            <span>检测到 Amily2 插件时，自动暂停第 4 步旧楼整理</span>
                         </label>
                     </div>
+                </div>
 
+                <div class="sd-section">
+                    <div class="sd-section-head">
+                        <strong>可选：虚构故事创作边界说明</strong>
+                    </div>
                     <div class="sd-row">
-                        <label for="sd_custom_framing">可选：虚构故事创作边界说明（给剧情策划和配角扮演参考）</label>
-                        <textarea id="sd_custom_framing" class="text_pole" rows="2" placeholder="可选：补充几句虚构创作说明，减少冲突或成人题材被误拒（留空即可）"></textarea>
+                        <label for="sd_custom_framing">给第 1 步导演和第 2 步角色演练参考，减少冲突或成人题材被误拒（留空即可）</label>
+                        <textarea id="sd_custom_framing" class="text_pole" rows="3" placeholder="可选：补充几句虚构创作说明（留空即可）"></textarea>
                     </div>
                 </div>
-            </details>
+
+                <div class="sd-section">
+                    <div class="sd-section-head">
+                        <strong>聊天框快捷命令与恢复默认</strong>
+                    </div>
+                    <div class="sd-cmd-list">
+                        <div><code>/sd status</code> — 查看当前聊天开关、已整理旧楼数、上一轮执行与送达状态</div>
+                        <div><code>/sd on</code> / <code>/sd off</code> — 单独开启或关闭当前聊天</div>
+                        <div><code>/sd backfill</code> — 手动批量整理当前聊天历史旧楼</div>
+                        <div><code>/sd clear</code> — 清空当前聊天的旧楼整理缓存（不改原聊天记录）</div>
+                    </div>
+                    <div class="sd-form-actions">
+                        <button id="sd_btn_reset_settings" type="button" class="menu_button sd-danger-btn">恢复默认配置（保留已添加的自定义 API）</button>
+                    </div>
+                    <div id="sd_reset_status" class="sd-inline-status" style="display:none;"></div>
+                </div>
+            </div>
         </div>
     </div>
 </div>

@@ -24,6 +24,7 @@ let _fallbackSettings = _createDefaultSettings();
 let _fallbackChatStore = _createEmptyChatStore();
 let _armedMainOverride = null;
 let _pendingTrace = null;
+let _pendingBrief = null;
 let _activeAbortController = null;
 
 function _createEmptyChatStore() {
@@ -33,6 +34,8 @@ function _createEmptyChatStore() {
         turn_counter: 0,
         chat_enabled: null,
         last_trace: null,
+        trace_history: [],
+        last_bookkeeper_trace: null,
     };
 }
 
@@ -89,6 +92,33 @@ export function saveSettings() {
     } catch {
         // Ignore save errors in non-ST mock environments.
     }
+}
+
+/**
+ * Resets global extension settings back to a deep-cloned DEFAULT_SETTINGS,
+ * while preserving the user's saved `customApis`, then persists settings.
+ * @returns {Record<string, any>}
+ */
+export function resetSettingsToDefault() {
+    const current = getSettings();
+    const preservedApis = Array.isArray(current.customApis)
+        ? _deepCloneValue(current.customApis)
+        : [];
+    const fresh = _createDefaultSettings();
+    fresh.customApis = preservedApis;
+
+    const ctx = getContext();
+    if (ctx) {
+        if (!ctx.extensionSettings || typeof ctx.extensionSettings !== 'object') {
+            ctx.extensionSettings = {};
+        }
+        ctx.extensionSettings[EXT_KEY] = fresh;
+    } else {
+        _fallbackSettings = fresh;
+    }
+
+    saveSettings();
+    return fresh;
 }
 
 /**
@@ -219,7 +249,9 @@ export function deleteCustomApi(id) {
  *   cadence_history: Array<any>,
  *   turn_counter: number,
  *   chat_enabled: boolean | null,
- *   last_trace: any
+ *   last_trace: any,
+ *   trace_history: Array<any>,
+ *   last_bookkeeper_trace: any
  * }}
  */
 export function getChatStore() {
@@ -248,6 +280,12 @@ export function getChatStore() {
     }
     if (store.last_trace === undefined) {
         store.last_trace = null;
+    }
+    if (!Array.isArray(store.trace_history)) {
+        store.trace_history = [];
+    }
+    if (store.last_bookkeeper_trace === undefined) {
+        store.last_bookkeeper_trace = null;
     }
     return store;
 }
@@ -305,6 +343,36 @@ export function getDetoxSummary(hash) {
 }
 
 /**
+ * Returns all cached factual summary entries for the active chat sorted newest-first (`ts` descending).
+ * @returns {Array<{ hash: string, summary: string, ts: number }>}
+ */
+export function getAllDetoxEntries() {
+    const map = getChatStore().detox_by_hash;
+    if (!map || typeof map !== 'object') {
+        return [];
+    }
+    const entries = [];
+    for (const [hash, raw] of Object.entries(map)) {
+        if (!hash || !raw) {
+            continue;
+        }
+        let summary = '';
+        let ts = 0;
+        if (typeof raw === 'string') {
+            summary = raw.trim();
+        } else if (typeof raw === 'object') {
+            summary = String(raw.summary ?? '').trim();
+            ts = Number(raw.ts) || 0;
+        }
+        if (summary) {
+            entries.push({ hash, summary, ts });
+        }
+    }
+    entries.sort((a, b) => b.ts - a.ts);
+    return entries;
+}
+
+/**
  * Stores a factual summary with LRU eviction by timestamp.
  * @param {string} hash
  * @param {string} summary
@@ -341,6 +409,36 @@ export async function clearDetoxSummaries() {
     const store = getChatStore();
     store.detox_by_hash = {};
     await saveChatStore();
+}
+
+/**
+ * Records the latest Step-4 bookkeeper execution trace on active chat metadata.
+ * @param {{ ts?: number, trigger?: string, processed?: number, remaining?: number, modelLabel?: string, durationMs?: number, error?: string | null }} entry
+ * @returns {{ ts: number, trigger: string, processed: number, remaining: number, modelLabel: string, durationMs: number, error: string | null } | null}
+ */
+export function recordBookkeeperTrace(entry) {
+    if (!entry || typeof entry !== 'object') {
+        return null;
+    }
+    const normalized = {
+        ts: Number(entry.ts) || Date.now(),
+        trigger: String(entry.trigger || 'auto'),
+        processed: Math.max(0, Number(entry.processed) || 0),
+        remaining: Math.max(0, Number(entry.remaining) || 0),
+        modelLabel: String(entry.modelLabel || ''),
+        durationMs: Math.max(0, Number(entry.durationMs) || 0),
+        error: entry.error ? String(entry.error) : null,
+    };
+    getChatStore().last_bookkeeper_trace = normalized;
+    return normalized;
+}
+
+/**
+ * Returns the latest Step-4 bookkeeper execution trace for the active chat, if any.
+ * @returns {{ ts: number, trigger: string, processed: number, remaining: number, modelLabel: string, durationMs: number, error: string | null } | null}
+ */
+export function getLastBookkeeperTrace() {
+    return getChatStore().last_bookkeeper_trace || null;
 }
 
 /**
@@ -427,6 +525,44 @@ export function clearMainOverride() {
 }
 
 /**
+ * Arms the ephemeral director brief text for double-insured verification/splice in `handlePromptReady`.
+ * @param {string | null} briefText
+ */
+export function armPendingBrief(briefText) {
+    const text = String(briefText ?? '').trim();
+    if (!text) {
+        _pendingBrief = null;
+        return;
+    }
+    _pendingBrief = { text, armedAt: Date.now() };
+}
+
+/**
+ * Peeks the currently armed director brief without consuming it.
+ * @returns {string}
+ */
+export function peekPendingBrief() {
+    if (!_pendingBrief) {
+        return '';
+    }
+    if (Date.now() - (Number(_pendingBrief.armedAt) || 0) > MAIN_OVERRIDE_TTL_MS) {
+        _pendingBrief = null;
+        return '';
+    }
+    return _pendingBrief.text;
+}
+
+/**
+ * Atomically consumes and clears the armed director brief.
+ * @returns {string}
+ */
+export function consumePendingBrief() {
+    const text = peekPendingBrief();
+    _pendingBrief = null;
+    return text;
+}
+
+/**
  * Stores the pending trace for attachment when the current turn finishes rendering.
  * @param {any} trace
  */
@@ -453,6 +589,48 @@ export function consumePendingTrace() {
  */
 export function getLastTrace() {
     return _pendingTrace || getChatStore().last_trace || null;
+}
+
+/**
+ * Prepends (newest-first) a turn trace into `getChatStore().trace_history` (capped to `max`, default 5),
+ * deduplicating by reference or `(ts, type)`, and synchronizes `last_trace`.
+ * @param {any} trace
+ * @param {number} [max=5]
+ * @returns {Array<any>}
+ */
+export function pushTraceHistory(trace, max = 5) {
+    const store = getChatStore();
+    if (!Array.isArray(store.trace_history)) {
+        store.trace_history = [];
+    }
+    if (!trace || typeof trace !== 'object') {
+        return store.trace_history;
+    }
+    const cap = Math.max(1, Math.floor(Number(max) || 5));
+    const existingIdx = store.trace_history.findIndex(
+        (item) => item === trace || (item && trace.ts && item.ts === trace.ts && item.type === trace.type),
+    );
+    if (existingIdx >= 0) {
+        store.trace_history.splice(existingIdx, 1);
+    }
+    store.trace_history.unshift(trace);
+    if (store.trace_history.length > cap) {
+        store.trace_history = store.trace_history.slice(0, cap);
+    }
+    store.last_trace = trace;
+    return store.trace_history;
+}
+
+/**
+ * Returns the recent turn trace history (newest-first, up to 5 entries).
+ * @returns {Array<any>}
+ */
+export function getTraceHistory() {
+    const store = getChatStore();
+    if (!Array.isArray(store.trace_history)) {
+        store.trace_history = [];
+    }
+    return store.trace_history;
 }
 
 /**

@@ -230,6 +230,141 @@ export function resolveProfileId(profileChoice) {
     return choice;
 }
 
+function _detectTavernModelRaw() {
+    const ctx = getContext();
+    if (!ctx) {
+        return '';
+    }
+    try {
+        if (typeof ctx.getChatCompletionModel === 'function') {
+            const direct = String(ctx.getChatCompletionModel() || '').trim();
+            if (direct) {
+                return direct;
+            }
+        }
+    } catch {
+        // Ignore ST model getter errors.
+    }
+
+    const oai = ctx.chatCompletionSettings || {};
+    const src = String(oai.chat_completion_source || '').toLowerCase();
+    const bySource = {
+        custom: oai.custom_model,
+        openai: oai.openai_model,
+        claude: oai.claude_model,
+        makersuite: oai.google_model,
+        vertexai: oai.vertexai_model,
+        openrouter: oai.openrouter_model,
+        deepseek: oai.deepseek_model,
+        groq: oai.groq_model,
+        mistralai: oai.mistralai_model,
+        xai: oai.xai_model,
+        cohere: oai.cohere_model,
+        perplexity: oai.perplexity_model,
+        aimlapi: oai.aimlapi_model,
+    };
+    const candidates = [
+        src ? bySource[src] : '',
+        oai.custom_model,
+        oai.openai_model,
+        oai.claude_model,
+        oai.google_model,
+        oai.vertexai_model,
+        oai.openrouter_model,
+        oai.deepseek_model,
+        oai.groq_model,
+    ];
+    for (const candidate of candidates) {
+        const text = String(candidate ?? '').trim();
+        if (text) {
+            return text;
+        }
+    }
+
+    const selectedProfileId = ctx?.extensionSettings?.connectionManager?.selectedProfile;
+    if (selectedProfileId) {
+        const matched = getAvailableConnectionProfiles().find((p) => p.id === String(selectedProfileId));
+        if (matched?.model) {
+            return matched.model;
+        }
+    }
+    return '';
+}
+
+/**
+ * Safely reads SillyTavern's active main chat model name, falling back to `'跟随酒馆当前模型'`.
+ * @returns {string}
+ */
+export function getCurrentTavernModelName() {
+    return _detectTavernModelRaw() || '跟随酒馆当前模型';
+}
+
+/**
+ * Builds a concise, human-readable route label for UI display and execution logs,
+ * e.g. `自定义「我的中转」/ gemini-4-carbon`, `酒馆当前接口 / gemini-4-argon`,
+ * `酒馆当前接口（默认模型）`, `酒馆预设「xxx」`.
+ * @param {string} [profileChoice='inherit']
+ * @param {string} [modelOverride='']
+ * @returns {string}
+ */
+export function describeRouteLabel(profileChoice = 'inherit', modelOverride = '') {
+    const choice = String(profileChoice || 'inherit').trim();
+    const cleanOverride = String(modelOverride ?? '').trim();
+
+    if (choice.startsWith('custom:')) {
+        const apiId = choice.slice('custom:'.length).trim();
+        const api = getCustomApiById(apiId);
+        if (!api) {
+            return '自定义接口（未找到）';
+        }
+        const resolved =
+            cleanOverride ||
+            String(api.defaultModel ?? '').trim() ||
+            String(api.models?.[0] ?? '').trim();
+        return resolved ? `自定义「${api.name}」/ ${resolved}` : `自定义「${api.name}」（未选模型）`;
+    }
+
+    if (!choice || choice === 'inherit') {
+        if (cleanOverride) {
+            return `酒馆当前接口 / ${cleanOverride}`;
+        }
+        const activeModel = _detectTavernModelRaw();
+        return activeModel ? `酒馆当前接口 / ${activeModel}` : '酒馆当前接口（默认模型）';
+    }
+
+    const profiles = getAvailableConnectionProfiles();
+    const matched = profiles.find((p) => p.id === choice || p.name === choice) || null;
+    const pName = matched?.name || choice;
+    const resolved = cleanOverride || String(matched?.model || '').trim();
+    return resolved ? `酒馆预设「${pName}」/ ${resolved}` : `酒馆预设「${pName}」`;
+}
+
+function _resolveRouteMeta(profileChoice = 'inherit', modelOverride = '') {
+    const choice = String(profileChoice || 'inherit').trim();
+    const cleanOverride = String(modelOverride ?? '').trim();
+    const routeLabel = describeRouteLabel(choice, cleanOverride);
+
+    if (choice.startsWith('custom:')) {
+        const apiId = choice.slice('custom:'.length).trim();
+        const api = getCustomApiById(apiId);
+        const resolvedModel =
+            cleanOverride ||
+            String(api?.defaultModel ?? '').trim() ||
+            String(api?.models?.[0] ?? '').trim();
+        return { routeLabel, resolvedModel };
+    }
+
+    const profileId = resolveProfileId(choice);
+    const matched = profileId
+        ? getAvailableConnectionProfiles().find((p) => p.id === profileId) || null
+        : null;
+    const resolvedModel =
+        cleanOverride ||
+        String(matched?.model || '').trim() ||
+        _detectTavernModelRaw();
+    return { routeLabel, resolvedModel };
+}
+
 function _extractStatusFromError(err) {
     const direct = Number(err?.status || err?.statusCode || err?.response?.status || 0);
     if (Number.isFinite(direct) && direct >= 100 && direct <= 599) {
@@ -575,7 +710,7 @@ export async function testRoleConnection({
             };
         }
         const effectiveModel = cleanModel || String(api.defaultModel || '').trim() || String(api.models?.[0] || '').trim();
-        const resolvedLabel = effectiveModel ? `${api.name}（${effectiveModel}）` : api.name;
+        const resolvedLabel = describeRouteLabel(choice, cleanModel);
         const res = await testCustomApiConnection({
             baseUrl: api.baseUrl,
             apiKey: api.apiKey,
@@ -599,7 +734,7 @@ export async function testRoleConnection({
             ok: false,
             message: errMsg,
             latencyMs: 0,
-            resolvedLabel: '酒馆当前接口',
+            resolvedLabel: '酒馆当前接口（默认模型）',
             error: errMsg,
         };
     }
@@ -607,21 +742,7 @@ export async function testRoleConnection({
     const profileId = resolveProfileId(choice);
     const profiles = getAvailableConnectionProfiles();
     const matchedProfile = profileId ? profiles.find((p) => p.id === profileId) : null;
-    const oai = ctx.chatCompletionSettings || {};
-
-    let resolvedLabel = '酒馆当前接口';
-    if (profileId) {
-        const pName = matchedProfile?.name || profileId;
-        const mLabel = cleanModel || matchedProfile?.model || '';
-        resolvedLabel = mLabel ? `酒馆连接预设：${pName}（${mLabel}）` : `酒馆连接预设：${pName}`;
-    } else {
-        const activeModel =
-            cleanModel ||
-            (typeof ctx.getChatCompletionModel === 'function'
-                ? ctx.getChatCompletionModel()
-                : oai.custom_model || oai.openai_model || '');
-        resolvedLabel = activeModel ? `酒馆当前接口（${activeModel}）` : '酒馆当前接口';
-    }
+    const resolvedLabel = describeRouteLabel(choice, cleanModel);
 
     const { signal: mergedSignal, isTimedOut, cleanup } = _createCombinedSignal(signal, timeoutMs);
     try {
@@ -1145,6 +1266,7 @@ async function _callCustomApiStructured({
     toolDescription,
     toolSchema,
     startTime,
+    routeLabel,
 }) {
     const api = getCustomApiById(apiId);
     if (!api) {
@@ -1156,8 +1278,15 @@ async function _callCustomApiStructured({
             error: '未找到所选的自定义 API（可能已被删除），请重新选择接口来源。',
             durationMs: Date.now() - startTime,
             usedFallback: false,
+            resolvedModel: '',
+            routeLabel,
         };
     }
+
+    const targetModel =
+        String(modelOverride ?? '').trim() ||
+        String(api.defaultModel ?? '').trim() ||
+        String(api.models?.[0] ?? '').trim();
 
     const endpoint = buildEndpointUrl(api.baseUrl, '/chat/completions');
     if (!endpoint) {
@@ -1169,13 +1298,10 @@ async function _callCustomApiStructured({
             error: `自定义 API「${api.name}」未配置有效的接口地址。`,
             durationMs: Date.now() - startTime,
             usedFallback: false,
+            resolvedModel: targetModel,
+            routeLabel,
         };
     }
-
-    const targetModel =
-        String(modelOverride ?? '').trim() ||
-        String(api.defaultModel ?? '').trim() ||
-        String(api.models?.[0] ?? '').trim();
 
     if (!targetModel) {
         return {
@@ -1186,6 +1312,8 @@ async function _callCustomApiStructured({
             error: `自定义 API「${api.name}」尚未指定模型，请设置默认模型或在助手栏填写模型名称。`,
             durationMs: Date.now() - startTime,
             usedFallback: false,
+            resolvedModel: '',
+            routeLabel,
         };
     }
 
@@ -1231,6 +1359,8 @@ async function _callCustomApiStructured({
                     ...parsed,
                     durationMs: Date.now() - startTime,
                     usedFallback: false,
+                    resolvedModel: targetModel,
+                    routeLabel,
                 };
             }
             primaryError = parsed.error || '未能解析结构化输出';
@@ -1251,6 +1381,8 @@ async function _callCustomApiStructured({
                 error: primaryError || '自定义 API 请求失败',
                 durationMs: Date.now() - startTime,
                 usedFallback: false,
+                resolvedModel: targetModel,
+                routeLabel,
             };
         }
 
@@ -1280,6 +1412,8 @@ async function _callCustomApiStructured({
                     ...parsed,
                     durationMs: Date.now() - startTime,
                     usedFallback: true,
+                    resolvedModel: targetModel,
+                    routeLabel,
                 };
             }
             attempt2Error = parsed.error || '未能解析 JSON 输出';
@@ -1300,6 +1434,8 @@ async function _callCustomApiStructured({
                 error: attempt2Error || primaryError || '自定义 API 请求失败',
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
+                resolvedModel: targetModel,
+                routeLabel,
             };
         }
 
@@ -1318,6 +1454,8 @@ async function _callCustomApiStructured({
                 error: attempt2Error || primaryError || '自定义 API 结构化调用失败',
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
+                resolvedModel: targetModel,
+                routeLabel,
             };
         }
 
@@ -1342,6 +1480,8 @@ async function _callCustomApiStructured({
                 ...parsed,
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
+                resolvedModel: targetModel,
+                routeLabel,
             };
         }
 
@@ -1353,6 +1493,8 @@ async function _callCustomApiStructured({
             error: plainRes.error || attempt2Error || primaryError || '自定义 API 请求失败',
             durationMs: Date.now() - startTime,
             usedFallback: true,
+            resolvedModel: targetModel,
+            routeLabel,
         };
     } finally {
         cleanup();
@@ -1367,6 +1509,7 @@ async function _callCustomApiStructured({
  *   and optional `modelOverride`
  * - Branch C (ST Connection Profile ID): ST ConnectionManagerRequestService with optional `modelOverride`
  *   and safe fallback dropping `reasoning_effort`.
+ * Always returns `resolvedModel` and `routeLabel` regardless of success or failure.
  */
 export async function callStructuredSubagent({
     profileChoice = 'inherit',
@@ -1386,6 +1529,7 @@ export async function callStructuredSubagent({
     const safeMaxTokens = Math.max(2048, Math.floor(Number(maxTokens) || 2048));
     const cleanModelOverride = String(modelOverride ?? '').trim();
     const cleanEffort = String(reasoningEffort ?? '').trim();
+    const { routeLabel, resolvedModel } = _resolveRouteMeta(choice, cleanModelOverride);
 
     // Branch A: Direct custom OpenAI-compatible API.
     if (choice.startsWith('custom:')) {
@@ -1401,6 +1545,7 @@ export async function callStructuredSubagent({
             toolDescription,
             toolSchema,
             startTime,
+            routeLabel,
         });
     }
 
@@ -1415,6 +1560,8 @@ export async function callStructuredSubagent({
             error: '未检测到酒馆运行环境',
             durationMs: 0,
             usedFallback: false,
+            resolvedModel,
+            routeLabel,
         };
     }
 
@@ -1461,6 +1608,8 @@ export async function callStructuredSubagent({
                     ...parsed,
                     durationMs: Date.now() - startTime,
                     usedFallback: false,
+                    resolvedModel,
+                    routeLabel,
                 };
             }
             primaryError = parsed.error || 'primary_unparsed';
@@ -1474,6 +1623,8 @@ export async function callStructuredSubagent({
                     error: isTimedOut() ? '请求超时' : 'aborted',
                     durationMs: Date.now() - startTime,
                     usedFallback: false,
+                    resolvedModel,
+                    routeLabel,
                 };
             }
             primaryError = String(err?.message || err || 'primary_error');
@@ -1489,6 +1640,8 @@ export async function callStructuredSubagent({
                 error: primaryError,
                 durationMs: Date.now() - startTime,
                 usedFallback: false,
+                resolvedModel,
+                routeLabel,
             };
         }
 
@@ -1520,6 +1673,8 @@ export async function callStructuredSubagent({
                     ...fbParsed,
                     durationMs: Date.now() - startTime,
                     usedFallback: true,
+                    resolvedModel,
+                    routeLabel,
                 };
             }
             fallback1Error = fbParsed.error || 'fallback_unparsed';
@@ -1533,6 +1688,8 @@ export async function callStructuredSubagent({
                     error: isTimedOut() ? '请求超时' : 'aborted',
                     durationMs: Date.now() - startTime,
                     usedFallback: true,
+                    resolvedModel,
+                    routeLabel,
                 };
             }
             fallback1Error = String(fbErr?.message || fbErr || primaryError);
@@ -1551,6 +1708,8 @@ export async function callStructuredSubagent({
                 error: fallback1Error || primaryError,
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
+                resolvedModel,
+                routeLabel,
             };
         }
 
@@ -1570,6 +1729,8 @@ export async function callStructuredSubagent({
                 ...plainParsed,
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
+                resolvedModel,
+                routeLabel,
             };
         } catch (plainErr) {
             return {
@@ -1582,6 +1743,8 @@ export async function callStructuredSubagent({
                     : String(plainErr?.message || plainErr || fallback1Error || primaryError),
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
+                resolvedModel,
+                routeLabel,
             };
         }
     } finally {

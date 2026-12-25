@@ -4,6 +4,7 @@ import {
     Semaphore,
     delay,
     callStructuredSubagent,
+    describeRouteLabel,
     inspectForRefusal,
     stripUpstreamArtifacts,
 } from './llm_client.js';
@@ -87,61 +88,224 @@ function extractNpcSpecificContext(npcName, ecosystem, ctx) {
     return parts.join('\n');
 }
 
+function _makeDefaultNpcTarget(name) {
+    return {
+        name,
+        knowledge_boundary: `仅知晓【${name}】亲身经历、亲眼所见或已公开的对话内容，不知晓其他人的私下盘算。`,
+        friction_trigger: '针对刚刚发生的最新言行，从自身立场、顾虑与脾气出发给出最直接的本能反应。',
+    };
+}
+
+function _resolveFallbackNpcTargets({ settings, ecosystem, ctx, coreChat, maxNpcs, activeSpeakerLower }) {
+    // Priority 1: User-specified roster hint (`settings.npcRosterHint`, comma-separated in CN/EN).
+    const rosterRaw = String(settings.npcRosterHint || '').trim();
+    if (rosterRaw) {
+        const seen = new Set();
+        const names = [];
+        for (const piece of rosterRaw.split(/[,，、;\n；]+/)) {
+            const clean = piece.trim();
+            if (!clean) continue;
+            const lower = clean.toLowerCase();
+            if (seen.has(lower)) continue;
+            seen.add(lower);
+            names.push(clean);
+            if (names.length >= maxNpcs) break;
+        }
+        if (names.length > 0) {
+            return {
+                source: 'roster',
+                targets: names.map(_makeDefaultNpcTarget),
+            };
+        }
+    }
+
+    // Priority 2: Group chat members (exclude activeSpeaker when multiple members exist; keep if only 1).
+    if ((ecosystem?.isGroupChat || ctx?.groupId) && Array.isArray(ctx?.groups)) {
+        const group = ctx.groups.find((g) => g && g.id === ctx.groupId);
+        if (group && Array.isArray(group.members)) {
+            const seen = new Set();
+            let memberNames = [];
+            for (const av of group.members) {
+                const matched = Array.isArray(ctx.characters)
+                    ? ctx.characters.find((c) => c && (c.avatar === av || c.name === av))
+                    : null;
+                const name = String(matched?.name || (typeof av === 'string' ? av.replace(/\.[^.]+$/, '') : '')).trim();
+                if (!name) continue;
+                const lower = name.toLowerCase();
+                if (seen.has(lower)) continue;
+                seen.add(lower);
+                memberNames.push(name);
+            }
+            if (memberNames.length > 1 && activeSpeakerLower) {
+                const others = memberNames.filter((n) => n.toLowerCase() !== activeSpeakerLower);
+                if (others.length > 0) {
+                    memberNames = others;
+                }
+            }
+            if (memberNames.length > 0) {
+                return {
+                    source: 'auto',
+                    targets: memberNames.slice(0, maxNpcs).map(_makeDefaultNpcTarget),
+                };
+            }
+        }
+    }
+
+    // Priority 3: Solo character card name (`ctx.name2` or active character card).
+    const cardCandidates = [];
+    if (ctx?.name2 && String(ctx.name2).trim()) {
+        cardCandidates.push(String(ctx.name2).trim());
+    }
+    if (ctx?.characters && ctx.characterId != null && ctx.characters[ctx.characterId]?.name) {
+        cardCandidates.push(String(ctx.characters[ctx.characterId].name).trim());
+    }
+    try {
+        const fields = ctx?.getCharacterCardFields?.();
+        if (fields?.name && String(fields.name).trim()) {
+            cardCandidates.push(String(fields.name).trim());
+        }
+    } catch {
+        // Ignore card field getter errors.
+    }
+    for (const candidate of cardCandidates) {
+        if (candidate) {
+            return {
+                source: 'auto',
+                targets: [_makeDefaultNpcTarget(candidate)],
+            };
+        }
+    }
+
+    // Priority 4: Recent AI floor speaker names from coreChat / ctx.chat.
+    const chatSources = [coreChat, ctx?.chat];
+    const seenSpeakers = new Set();
+    const speakerNames = [];
+    for (const list of chatSources) {
+        if (!Array.isArray(list)) continue;
+        for (let i = list.length - 1; i >= 0 && speakerNames.length < maxNpcs; i--) {
+            const msg = list[i];
+            if (!msg || msg.is_user || msg.is_system) continue;
+            const name = String(msg.name || '').trim();
+            if (!name) continue;
+            const lower = name.toLowerCase();
+            if (seenSpeakers.has(lower)) continue;
+            seenSpeakers.add(lower);
+            speakerNames.push(name);
+        }
+        if (speakerNames.length > 0) break;
+    }
+
+    if (speakerNames.length > 0) {
+        return {
+            source: 'auto',
+            targets: speakerNames.slice(0, maxNpcs).map(_makeDefaultNpcTarget),
+        };
+    }
+
+    return { source: 'none', targets: [] };
+}
+
 /**
  * Independent perspective NPC reaction simulator.
  * Runs isolated actor subcalls in parallel (capped concurrency + 350ms stagger),
  * producing unfiltered first-person reactions BEFORE the onstage prose writer runs.
+ * Supports automatic target resolution when `npcMode !== 'director_only'` and director did not nominate any NPCs.
  *
  * @param {object} params
- * @param {Array<{name: string, knowledge_boundary?: string, friction_trigger?: string}>} params.nominatedNpcs
+ * @param {Array<{name: string, knowledge_boundary?: string, friction_trigger?: string}>} [params.nominatedNpcs]
  * @param {Array<object>} params.coreChat
  * @param {object} params.ecosystem
  * @param {string} params.latestUserText
  * @param {AbortSignal} [params.signal]
  */
-export async function runBlindNpcSandbox({ nominatedNpcs, coreChat, ecosystem, latestUserText, signal }) {
+export async function runBlindNpcSandbox({ nominatedNpcs = [], coreChat, ecosystem, latestUserText, signal }) {
+    const startTime = Date.now();
     const settings = getSettings();
     const ctx = getContext();
+    const fallbackRouteLabel = describeRouteLabel(settings.npcSandboxProfile, settings.npcModel);
 
-    if (!settings.enableNpcSandbox || !Array.isArray(nominatedNpcs) || nominatedNpcs.length === 0) {
-        return { impulses: [], droppedCount: 0 };
+    if (!settings.enableNpcSandbox) {
+        return {
+            impulses: [],
+            droppedCount: 0,
+            routeLabel: fallbackRouteLabel,
+            resolvedModel: '',
+            durationMs: 0,
+            errors: [],
+            targetNames: [],
+            source: 'none',
+        };
     }
 
-    const activeSpeakerLower = ecosystem?.isGroupChat
-        ? String(ecosystem.activeSpeaker || '').trim().toLowerCase()
+    const activeSpeakerLower = (ecosystem?.isGroupChat || ctx?.groupId)
+        ? String(ecosystem?.activeSpeaker || ctx?.name2 || '').trim().toLowerCase()
         : '';
-
-    const seen = new Set();
-    const filtered = [];
     const maxNpcs = Math.max(1, Math.min(3, Number(settings.maxNpcAgents) || 2));
+    const npcMode = settings.npcMode === 'director_only' ? 'director_only' : 'always';
 
-    for (const rawNpc of nominatedNpcs) {
-        if (!rawNpc || typeof rawNpc.name !== 'string') continue;
-        const cleanName = rawNpc.name.trim();
-        if (!cleanName) continue;
-        const lower = cleanName.toLowerCase();
-        if (seen.has(lower)) continue;
-        if (activeSpeakerLower && lower === activeSpeakerLower) continue;
-        seen.add(lower);
-        filtered.push({
-            name: cleanName,
-            knowledge_boundary: String(rawNpc.knowledge_boundary || '').trim(),
-            friction_trigger: String(rawNpc.friction_trigger || '').trim(),
+    let source = 'none';
+    const filtered = [];
+
+    if (Array.isArray(nominatedNpcs) && nominatedNpcs.length > 0) {
+        const seen = new Set();
+        const validNamed = nominatedNpcs.filter((n) => n && typeof n.name === 'string' && n.name.trim());
+        for (const rawNpc of validNamed) {
+            const cleanName = rawNpc.name.trim();
+            const lower = cleanName.toLowerCase();
+            if (seen.has(lower)) continue;
+            if (activeSpeakerLower && lower === activeSpeakerLower && validNamed.length > 1) continue;
+            seen.add(lower);
+            filtered.push({
+                name: cleanName,
+                knowledge_boundary: String(rawNpc.knowledge_boundary || '').trim(),
+                friction_trigger: String(rawNpc.friction_trigger || '').trim(),
+            });
+            if (filtered.length >= maxNpcs) break;
+        }
+        if (filtered.length > 0) {
+            source = 'director';
+        }
+    }
+
+    if (filtered.length === 0 && npcMode !== 'director_only') {
+        const fallback = _resolveFallbackNpcTargets({
+            settings,
+            ecosystem,
+            ctx,
+            coreChat,
+            maxNpcs,
+            activeSpeakerLower,
         });
-        if (filtered.length >= maxNpcs) break;
+        source = fallback.source;
+        for (const t of fallback.targets) {
+            filtered.push(t);
+        }
     }
 
     if (filtered.length === 0) {
-        return { impulses: [], droppedCount: 0 };
+        return {
+            impulses: [],
+            droppedCount: 0,
+            routeLabel: fallbackRouteLabel,
+            resolvedModel: '',
+            durationMs: Date.now() - startTime,
+            errors: [],
+            targetNames: [],
+            source: 'none',
+        };
     }
 
+    const targetNames = filtered.map((n) => n.name);
     const recentDialogue = buildRecentPublicDialogue(coreChat, 4);
     const concurrency = Math.max(1, Math.min(4, Number(settings.maxConcurrency) || 2));
     const sem = new Semaphore(concurrency);
     const framingNote = String(settings.customFramingNote || '').trim();
 
     let droppedCount = 0;
+    let resolvedModel = '';
+    let routeLabel = fallbackRouteLabel;
     const impulses = [];
+    const errors = [];
 
     const tasks = filtered.map((npc, index) => sem.run(async () => {
         if (signal?.aborted) return;
@@ -188,8 +352,19 @@ export async function runBlindNpcSandbox({ nominatedNpcs, coreChat, ecosystem, l
             fallbackJsonSchemaName: 'submit_npc_impulse',
         });
 
+        if (result.resolvedModel && !resolvedModel) {
+            resolvedModel = result.resolvedModel;
+        }
+        if (result.routeLabel) {
+            routeLabel = result.routeLabel;
+        }
+
         if (!result.ok || result.refused || !result.data || typeof result.data !== 'object') {
             droppedCount++;
+            const reason = result.refused
+                ? `模型拒答（${result.error || 'refused'}）`
+                : (result.error || '调用失败');
+            errors.push(`${npc.name}: ${reason}`);
             return;
         }
 
@@ -199,11 +374,13 @@ export async function runBlindNpcSandbox({ nominatedNpcs, coreChat, ecosystem, l
 
         if (!gut && !line && !bias) {
             droppedCount++;
+            errors.push(`${npc.name}: 返回内容为空`);
             return;
         }
 
         if (inspectForRefusal(`${gut}\n${line}\n${bias}`)?.refused) {
             droppedCount++;
+            errors.push(`${npc.name}: 内容触发安全拒答过滤`);
             return;
         }
 
@@ -222,5 +399,11 @@ export async function runBlindNpcSandbox({ nominatedNpcs, coreChat, ecosystem, l
     return {
         impulses,
         droppedCount,
+        routeLabel,
+        resolvedModel,
+        durationMs: Date.now() - startTime,
+        errors,
+        targetNames,
+        source,
     };
 }

@@ -3,7 +3,7 @@ import { sanitizeProse, hashSanitizedProse } from './tag_sanitizer.js';
 import { enqueueUncachedFloors } from './bookkeeper_queue.js';
 
 /**
- * Mechanism 2: Non-Destructive In-Flight Context Detox.
+ * Non-destructive in-flight older floor compaction.
  * Replaces older eligible AI floors inside `coreChat` (the outbound prompt copy)
  * with neutral, style-free factual event summaries.
  *
@@ -100,7 +100,7 @@ export function applyContextDetox(coreChat, ecosystem, isContinue = false) {
         });
     }
 
-    if (misses.length > 0) {
+    if (misses.length > 0 && settings.enableAsyncBookkeeper) {
         enqueueUncachedFloors(misses);
     }
 

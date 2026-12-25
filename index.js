@@ -18,9 +18,13 @@ import {
     setPendingTrace,
     consumePendingTrace,
     getLastTrace,
+    pushTraceHistory,
+    armPendingBrief,
+    consumePendingBrief,
     createRunAbortController,
     abortActiveRun,
 } from './src/state.js';
+import { describeRouteLabel, getCurrentTavernModelName } from './src/llm_client.js';
 import { detectEcosystem, harvestEcosystemSnapshot } from './src/ecosystem_bridge.js';
 import { analyzeCadence } from './src/cadence_telemetry.js';
 import { applyContextDetox } from './src/context_detox.js';
@@ -37,8 +41,10 @@ import {
 } from './src/bookkeeper_queue.js';
 import {
     initUi,
+    setDryTestRunner,
     syncSettingsToDom,
     refreshEcosystemBadges,
+    renderRunLogs,
     showLiveStatusBanner,
     updateLiveStatusBanner,
     hideLiveStatusBanner,
@@ -62,6 +68,23 @@ export function clearEphemeralBrief() {
 }
 
 /**
+ * Extracts text from either OpenAI-format (`content` string or parts array) or ST-format (`mes`) messages.
+ * @param {any} msg
+ * @returns {string}
+ */
+function extractChatMessageText(msg) {
+    if (!msg || typeof msg !== 'object') return '';
+    if (typeof msg.content === 'string') return msg.content;
+    if (Array.isArray(msg.content)) {
+        return msg.content
+            .map((part) => (typeof part === 'string' ? part : (part?.text || '')))
+            .join('\n');
+    }
+    if (typeof msg.mes === 'string') return msg.mes;
+    return '';
+}
+
+/**
  * Finds the most recent non-empty user message text from `coreChat`.
  * @param {Array<object>} coreChat
  * @returns {string}
@@ -79,6 +102,161 @@ function extractLatestUserText(coreChat) {
 }
 
 /**
+ * Safely normalizes Step 1 director result into trace shape.
+ * @param {any} director
+ * @param {Record<string, any>} settings
+ */
+function normalizeDirectorTrace(director, settings) {
+    return {
+        skipped: Boolean(director?.skipped),
+        reason: director?.reason || null,
+        durationMs: Number(director?.durationMs) || 0,
+        refused: Boolean(director?.refused),
+        error: director?.error || null,
+        routeLabel: director?.routeLabel || describeRouteLabel(settings.directorProfile, settings.directorModel),
+        resolvedModel: director?.resolvedModel || '',
+        plan: director?.plan || null,
+    };
+}
+
+/**
+ * Safely normalizes Step 2 NPC result into trace shape.
+ * @param {any} npcResult
+ * @param {Record<string, any>} settings
+ */
+function normalizeNpcTrace(npcResult, settings) {
+    return {
+        skipped: Boolean(npcResult?.skipped),
+        reason: npcResult?.reason || null,
+        impulses: Array.isArray(npcResult?.impulses) ? npcResult.impulses : [],
+        droppedCount: Number(npcResult?.droppedCount) || 0,
+        durationMs: Number(npcResult?.durationMs) || 0,
+        routeLabel: npcResult?.routeLabel || describeRouteLabel(settings.npcSandboxProfile, settings.npcModel),
+        resolvedModel: npcResult?.resolvedModel || '',
+        errors: Array.isArray(npcResult?.errors) ? npcResult.errors : [],
+        targetNames: Array.isArray(npcResult?.targetNames) ? npcResult.targetNames : [],
+        source: npcResult?.source || 'none',
+    };
+}
+
+/**
+ * Runs a read-only dry test of the pre-write pipeline (Step 1 Director + Step 2 NPC + Cadence + Brief assembly)
+ * without sending any chat message or mutating `ctx.chat`. Persists result to `trace_history` as `type: 'dry_test'`.
+ *
+ * @param {(msg: string) => void} [onProgress]
+ * @returns {Promise<object>}
+ */
+export async function runPipelineDryTest(onProgress) {
+    const startTs = Date.now();
+    const ctx = getContext();
+    const settings = getSettings();
+
+    // Build a shallow read-only clone so ctx.chat is NEVER mutated.
+    const rawChat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const chatCopy = rawChat.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+    const latestUserText = extractLatestUserText(chatCopy)
+        || '（试跑预览：请结合当前角色设定、世界书与现场对话，推演接下来的剧情方向与角色反应）';
+
+    onProgress?.('正在读取当前对话、世界书与节奏状态...');
+    const ecosystem = await harvestEcosystemSnapshot(chatCopy, latestUserText);
+
+    const cadence = settings.enableCadenceTelemetry
+        ? analyzeCadence(chatCopy, settings.cadenceWindow)
+        : null;
+
+    let director = {
+        skipped: true,
+        reason: 'disabled',
+        plan: null,
+        durationMs: 0,
+        refused: false,
+        error: null,
+        routeLabel: describeRouteLabel(settings.directorProfile, settings.directorModel),
+        resolvedModel: '',
+    };
+
+    if (settings.enableRole1Director && !ecosystem.shouldYieldDirector) {
+        onProgress?.('第 1 步：正在运行导演定大纲与查设定...');
+        director = await runDirectorBrain({
+            coreChat: chatCopy,
+            ecosystem,
+            cadence,
+            latestUserText,
+        });
+    } else if (ecosystem.shouldYieldDirector) {
+        director = {
+            ...director,
+            reason: 'yielded_to_stepped_thinking',
+        };
+    }
+
+    const nominatedNpcs = Array.isArray(director?.plan?.blind_npcs) ? director.plan.blind_npcs : [];
+    const shouldRunNpc = Boolean(settings.enableNpcSandbox)
+        && (nominatedNpcs.length > 0 || settings.npcMode !== 'director_only');
+
+    let npcResult = {
+        skipped: true,
+        reason: !settings.enableNpcSandbox ? 'disabled' : 'no_director_nomination',
+        impulses: [],
+        droppedCount: 0,
+        durationMs: 0,
+        routeLabel: describeRouteLabel(settings.npcSandboxProfile, settings.npcModel),
+        resolvedModel: '',
+        errors: [],
+        targetNames: [],
+        source: 'none',
+    };
+
+    if (shouldRunNpc) {
+        const npcNames = nominatedNpcs.map((n) => n.name).filter(Boolean).join('、');
+        onProgress?.(
+            npcNames
+                ? `第 2 步：正在演练角色独立反应（${npcNames}）...`
+                : '第 2 步：正在自动识别角色并演练独立反应...',
+        );
+        npcResult = await runBlindNpcSandbox({
+            nominatedNpcs,
+            coreChat: chatCopy,
+            ecosystem,
+            latestUserText,
+        });
+    }
+
+    const brief = assembleFinalBrief({
+        plan: director?.plan || null,
+        npcResult,
+        cadence,
+        ecosystem,
+    });
+
+    const trace = {
+        ts: Date.now(),
+        type: 'dry_test',
+        totalDurationMs: Date.now() - startTs,
+        detox: { active: false, swappedCount: 0, reusedQvinkCount: 0, missCount: 0 },
+        cadence: cadence ? {
+            analyzedCount: cadence.analyzedCount,
+            densityLevel: cadence.densityLevel,
+            positiveDirectives: cadence.positiveDirectives,
+            summaryLine: cadence.summaryLine,
+        } : null,
+        director: normalizeDirectorTrace(director, settings),
+        npc: normalizeNpcTrace(npcResult, settings),
+        onstageOverride: null,
+        mainModelLabel: getCurrentTavernModelName(),
+        briefChars: brief.length,
+        briefText: brief,
+        injectionVerified: false,
+        injectionMethod: 'dry_test_only',
+    };
+
+    pushTraceHistory(trace, 5);
+    await saveChatStore();
+    renderRunLogs();
+    return trace;
+}
+
+/**
  * Main SillyTavern `generate_interceptor` entry (`loading_order: 50`).
  * Never throws and never blocks normal RP generation if a subcall fails or times out.
  *
@@ -90,6 +268,7 @@ function extractLatestUserText(coreChat) {
 export async function storyDirectorIntercept(coreChat, contextSize, abort, type) {
     cancelBookkeeperRun('foreground_turn');
     clearEphemeralBrief();
+    consumePendingBrief();
     clearMainOverride();
 
     if (isRunning) return;
@@ -120,6 +299,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
     }
 
     isRunning = true;
+    const startTs = Date.now();
     const ctx = getContext();
     const settings = getSettings();
     const runController = createRunAbortController();
@@ -150,9 +330,18 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
             });
         }
 
-        let director = { skipped: true, reason: 'disabled', plan: null, durationMs: 0, refused: false, error: null };
+        let director = {
+            skipped: true,
+            reason: 'disabled',
+            plan: null,
+            durationMs: 0,
+            refused: false,
+            error: null,
+            routeLabel: describeRouteLabel(settings.directorProfile, settings.directorModel),
+            resolvedModel: '',
+        };
         if (settings.enableRole1Director && !ecosystem.shouldYieldDirector && !signal.aborted) {
-            updateLiveStatusBanner(`${EXT_DISPLAY_NAME} · 正在核对世界书和设定...`);
+            updateLiveStatusBanner(`${EXT_DISPLAY_NAME} · 第 1 步：正在核对世界书和定大纲...`);
             director = await runDirectorBrain({
                 coreChat,
                 ecosystem,
@@ -161,14 +350,36 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
                 signal,
             });
         } else if (ecosystem.shouldYieldDirector) {
-            director = { skipped: true, reason: 'yielded_to_stepped_thinking', plan: null, durationMs: 0, refused: false, error: null };
+            director = {
+                ...director,
+                reason: 'yielded_to_stepped_thinking',
+            };
         }
 
-        let npcResult = { impulses: [], droppedCount: 0 };
-        const nominatedNpcs = director?.plan?.blind_npcs;
-        if (!signal.aborted && Array.isArray(nominatedNpcs) && nominatedNpcs.length > 0 && settings.enableNpcSandbox) {
+        const nominatedNpcs = Array.isArray(director?.plan?.blind_npcs) ? director.plan.blind_npcs : [];
+        const shouldRunNpc = !signal.aborted
+            && Boolean(settings.enableNpcSandbox)
+            && (nominatedNpcs.length > 0 || settings.npcMode !== 'director_only');
+
+        let npcResult = {
+            skipped: true,
+            reason: !settings.enableNpcSandbox ? 'disabled' : 'no_director_nomination',
+            impulses: [],
+            droppedCount: 0,
+            durationMs: 0,
+            routeLabel: describeRouteLabel(settings.npcSandboxProfile, settings.npcModel),
+            resolvedModel: '',
+            errors: [],
+            targetNames: [],
+            source: 'none',
+        };
+        if (shouldRunNpc) {
             const npcNames = nominatedNpcs.map((n) => n.name).filter(Boolean).join('、');
-            updateLiveStatusBanner(`${EXT_DISPLAY_NAME} · 正在模拟配角反应（${npcNames}）...`);
+            updateLiveStatusBanner(
+                npcNames
+                    ? `${EXT_DISPLAY_NAME} · 第 2 步：正在演练角色反应（${npcNames}）...`
+                    : `${EXT_DISPLAY_NAME} · 第 2 步：正在演练角色独立反应...`,
+            );
             npcResult = await runBlindNpcSandbox({
                 nominatedNpcs,
                 coreChat,
@@ -180,6 +391,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
 
         if (signal.aborted) {
             clearEphemeralBrief();
+            consumePendingBrief();
             clearMainOverride();
             return;
         }
@@ -194,6 +406,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
         const trace = {
             ts: Date.now(),
             type: normType || 'normal',
+            totalDurationMs: Date.now() - startTs,
             detox,
             cadence: cadence ? {
                 analyzedCount: cadence.analyzedCount,
@@ -201,37 +414,70 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
                 positiveDirectives: cadence.positiveDirectives,
                 summaryLine: cadence.summaryLine,
             } : null,
-            director: {
-                skipped: Boolean(director?.skipped),
-                reason: director?.reason || null,
-                durationMs: director?.durationMs || 0,
-                refused: Boolean(director?.refused),
-                error: director?.error || null,
-                plan: director?.plan || null,
-            },
-            npc: npcResult,
+            director: normalizeDirectorTrace(director, settings),
+            npc: normalizeNpcTrace(npcResult, settings),
             onstageOverride: null,
+            mainModelLabel: getCurrentTavernModelName(),
             briefChars: brief.length,
+            briefText: brief,
+            injectionVerified: false,
+            injectionMethod: brief ? 'pending' : 'none',
         };
 
         if (settings.reviewBeforeWrite && brief) {
             hideLiveStatusBanner();
             brief = await showReviewPopup(brief, trace);
             trace.briefChars = brief.length;
+            trace.briefText = brief;
+            if (!brief) {
+                trace.injectionMethod = 'none';
+            }
         }
 
+        // Double-insurance injection:
+        // 1) Direct coreChat splice when compat mode enabled or setExtensionPrompt unavailable (ONLY on outbound copy).
+        // 2) Standard setExtensionPrompt + armed fallback verified & spliced in CHAT_COMPLETION_PROMPT_READY.
         if (brief) {
-            ctx?.setExtensionPrompt?.(EXT_PROMPT_KEY, brief, 1, 1, false, 1);
+            const canDirectCoreChat = Array.isArray(coreChat) && coreChat !== ctx?.chat;
+            const useDirectCoreChat = Boolean(settings.directCoreChatInject)
+                || typeof ctx?.setExtensionPrompt !== 'function';
+
+            if (useDirectCoreChat && canDirectCoreChat) {
+                let insertIdx = coreChat.length;
+                for (let i = coreChat.length - 1; i >= 0; i--) {
+                    if (coreChat[i]?.is_user && !coreChat[i]?.is_system) {
+                        insertIdx = i;
+                        break;
+                    }
+                }
+                coreChat.splice(insertIdx, 0, {
+                    is_user: true,
+                    is_system: false,
+                    name: '剧情导演备忘',
+                    mes: brief,
+                    extra: {},
+                });
+                trace.injectionVerified = true;
+                trace.injectionMethod = 'core_chat_direct';
+                consumePendingBrief();
+            } else {
+                ctx?.setExtensionPrompt?.(EXT_PROMPT_KEY, brief, 1, 1, false, 1);
+                armPendingBrief(brief);
+                trace.injectionVerified = false;
+                trace.injectionMethod = 'pending';
+            }
         }
 
         const onstageOverride = prepareOnstageOverride();
         trace.onstageOverride = onstageOverride;
+        trace.totalDurationMs = Date.now() - startTs;
 
         incrementTurnCounter();
         setPendingTrace(trace);
     } catch (err) {
         console.warn(`[${EXT_DISPLAY_NAME}] interceptor degraded cleanly:`, err);
         clearEphemeralBrief();
+        consumePendingBrief();
         clearMainOverride();
     } finally {
         isRunning = false;
@@ -242,13 +488,45 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
 globalThis.storyDirectorIntercept = storyDirectorIntercept;
 
 /**
- * Wipes temporary suggestion immediately once SillyTavern finishes assembling the real prompt.
+ * Verifies that `<story_director_notes>` actually made it into the outgoing prompt messages.
+ * If missing (e.g. preset or ST fork ignored extensionPrompts), splices it safely before the last user message.
+ * Immediately clears ephemeral extension prompt afterward.
+ *
  * @param {object} eventData
  */
 export function handlePromptReady(eventData) {
-    if (!eventData?.dryRun) {
-        clearEphemeralBrief();
+    if (eventData?.dryRun) return;
+
+    const armed = consumePendingBrief();
+    const activeTrace = getLastTrace();
+
+    if (armed && Array.isArray(eventData?.chat)) {
+        const alreadyInjected = eventData.chat.some((msg) =>
+            extractChatMessageText(msg).includes('<story_director_notes>'),
+        );
+
+        if (alreadyInjected) {
+            if (activeTrace && activeTrace.type !== 'dry_test') {
+                activeTrace.injectionVerified = true;
+                activeTrace.injectionMethod = 'extension_prompt';
+            }
+        } else {
+            let insertIdx = eventData.chat.length;
+            for (let i = eventData.chat.length - 1; i >= 0; i--) {
+                if (eventData.chat[i]?.role === 'user') {
+                    insertIdx = i;
+                    break;
+                }
+            }
+            eventData.chat.splice(insertIdx, 0, { role: 'user', content: armed });
+            if (activeTrace && activeTrace.type !== 'dry_test') {
+                activeTrace.injectionVerified = true;
+                activeTrace.injectionMethod = 'prompt_ready_splice';
+            }
+        }
     }
+
+    clearEphemeralBrief();
 }
 
 /**
@@ -284,49 +562,60 @@ export function handleGenerationStarted() {
 export function handleGenerationStopped() {
     abortActiveRun('user_stopped');
     clearEphemeralBrief();
+    consumePendingBrief();
     clearMainOverride();
     hideLiveStatusBanner();
 }
 
 /**
- * Persists the pending turn trace onto the latest AI message's `extra[EXT_KEY]` (and active swipe).
+ * Persists the pending turn trace into `trace_history` and onto the latest AI message's `extra[EXT_KEY]`.
  */
 export function handleGenerationEnded() {
     clearEphemeralBrief();
+    consumePendingBrief();
     clearMainOverride();
 
     const trace = consumePendingTrace();
     if (!trace) return;
 
+    if (trace.briefChars > 0 && !trace.injectionVerified) {
+        trace.injectionMethod = 'unverified_suggest_compat';
+    }
+
+    pushTraceHistory(trace, 5);
+
     const ctx = getContext();
     const chat = ctx?.chat;
-    if (!Array.isArray(chat) || chat.length === 0) return;
+    if (Array.isArray(chat) && chat.length > 0) {
+        let lastAiIdx = -1;
+        for (let i = chat.length - 1; i >= 0; i--) {
+            if (chat[i] && !chat[i].is_user && !chat[i].is_system) {
+                lastAiIdx = i;
+                break;
+            }
+        }
+        if (lastAiIdx >= 0) {
+            const msg = chat[lastAiIdx];
+            if (!msg.extra || typeof msg.extra !== 'object') {
+                msg.extra = {};
+            }
+            msg.extra[EXT_KEY] = trace;
 
-    let lastAiIdx = -1;
-    for (let i = chat.length - 1; i >= 0; i--) {
-        if (chat[i] && !chat[i].is_user && !chat[i].is_system) {
-            lastAiIdx = i;
-            break;
+            const swipeId = msg.swipe_id;
+            if (typeof swipeId === 'number' && Array.isArray(msg.swipe_info) && msg.swipe_info[swipeId]) {
+                if (!msg.swipe_info[swipeId].extra || typeof msg.swipe_info[swipeId].extra !== 'object') {
+                    msg.swipe_info[swipeId].extra = {};
+                }
+                msg.swipe_info[swipeId].extra[EXT_KEY] = structuredClone(trace);
+            }
+
+            ctx?.saveChat?.();
+            renderTraceCardOnMessage(lastAiIdx, trace);
         }
     }
-    if (lastAiIdx < 0) return;
 
-    const msg = chat[lastAiIdx];
-    if (!msg.extra || typeof msg.extra !== 'object') {
-        msg.extra = {};
-    }
-    msg.extra[EXT_KEY] = trace;
-
-    const swipeId = msg.swipe_id;
-    if (typeof swipeId === 'number' && Array.isArray(msg.swipe_info) && msg.swipe_info[swipeId]) {
-        if (!msg.swipe_info[swipeId].extra || typeof msg.swipe_info[swipeId].extra !== 'object') {
-            msg.swipe_info[swipeId].extra = {};
-        }
-        msg.swipe_info[swipeId].extra[EXT_KEY] = structuredClone(trace);
-    }
-
-    ctx?.saveChat?.();
-    renderTraceCardOnMessage(lastAiIdx, trace);
+    void saveChatStore();
+    renderRunLogs();
 }
 
 /**
@@ -373,6 +662,7 @@ export function handleMessageSwiped(mesId) {
 export function handleChatChanged() {
     cancelBookkeeperRun('chat_changed', true);
     consumePendingTrace();
+    consumePendingBrief();
     clearEphemeralBrief();
     clearMainOverride();
     hideLiveStatusBanner();
@@ -430,11 +720,23 @@ export function registerEventHandlers() {
  */
 function formatLastTurnStatus(last) {
     if (!last) return '暂无上一轮记录';
-    if (last.director?.refused) return '上轮剧情策划被模型拒答';
-    if (last.director?.error) return `上轮剧情策划失败（${last.director.error}）`;
-    if (last.director?.plan?.action === 'write_now') return '上轮剧情策划：直接开写';
-    if (last.director?.plan?.action === 'brief') return '上轮剧情策划：已给出剧情建议';
-    return '上轮已运行';
+    if (last.director?.refused) return '上轮导演被模型拒答';
+    if (last.director?.error) return `上轮导演失败（${last.director.error}）`;
+    const parts = [];
+    if (last.director?.plan?.action === 'write_now') {
+        parts.push('导演:直接开写');
+    } else if (last.director?.plan?.action === 'brief') {
+        parts.push('导演:已给建议');
+    }
+    if (last.npc?.impulses?.length) {
+        parts.push(`角色:${last.npc.impulses.map((x) => x.name).join('/')}`);
+    }
+    if (last.injectionVerified) {
+        parts.push('已确认送达主笔');
+    } else if (last.briefChars > 0 && last.type !== 'dry_test') {
+        parts.push('未确认送达主笔');
+    }
+    return parts.length > 0 ? `上轮(${parts.join('，')})` : '上轮已运行';
 }
 
 /**
@@ -519,7 +821,7 @@ function registerCommandsAndActions() {
                     const store = getChatStore();
                     const next = !isEffectiveEnabled();
                     store.chat_enabled = next;
-                    saveChatStore();
+                    void saveChatStore();
                     syncSettingsToDom();
                     globalThis.toastr?.info?.(
                         next ? `当前聊天已开启${EXT_DISPLAY_NAME}` : `当前聊天已关闭${EXT_DISPLAY_NAME}`,
@@ -533,15 +835,18 @@ function registerCommandsAndActions() {
     }
 }
 
+setDryTestRunner(runPipelineDryTest);
+
 /**
  * Initializes the Story Director SillyTavern extension cleanly.
  */
 export async function initExtension() {
     getSettings();
+    setDryTestRunner(runPipelineDryTest);
     registerEventHandlers();
     registerCommandsAndActions();
     try {
-        await initUi();
+        await initUi({ onRunDryTest: runPipelineDryTest });
     } catch (err) {
         console.warn(`[${EXT_DISPLAY_NAME}] UI init skipped:`, err);
     }

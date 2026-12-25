@@ -3,6 +3,7 @@ import {
     getContext,
     getSettings,
     saveSettings,
+    resetSettingsToDefault,
     getChatStore,
     saveChatStore,
     isEffectiveEnabled,
@@ -10,6 +11,10 @@ import {
     getCustomApiById,
     upsertCustomApi,
     deleteCustomApi,
+    getAllDetoxEntries,
+    getLastBookkeeperTrace,
+    getLastTrace,
+    getTraceHistory,
 } from './state.js';
 import { detectEcosystem } from './ecosystem_bridge.js';
 import {
@@ -18,18 +23,25 @@ import {
     fetchCustomApiModels,
     testCustomApiConnection,
     testRoleConnection,
+    describeRouteLabel,
+    getCurrentTavernModelName,
 } from './llm_client.js';
 import { runManualBackfill, cancelBookkeeperRun } from './bookkeeper_queue.js';
 
 const BANNER_ID = 'sd-live-status-banner';
 let currentStopCallback = null;
+let dryTestRunner = null;
 let formFetchedModels = [];
+let activeTab = 'pipeline';
+let selectedLogIndex = 0;
 const apiCardStatusMap = new Map();
+
+const TAB_KEYS = ['pipeline', 'logs', 'apis', 'advanced'];
 
 const ROLE_CONFIGS = [
     {
         key: 'director',
-        label: '剧情策划',
+        label: '第 1 步导演策划',
         profileSettingKey: 'directorProfile',
         modelSettingKey: 'directorModel',
         profileSelectId: 'sd_director_profile',
@@ -38,11 +50,12 @@ const ROLE_CONFIGS = [
         datalistId: 'sd_director_models_list',
         fetchBtnId: 'sd_btn_fetch_director_models',
         testBtnId: 'sd_btn_test_director',
+        gotoApiBtnId: 'sd_btn_goto_api_director',
         statusId: 'sd_director_test_status',
     },
     {
         key: 'npc',
-        label: '配角扮演',
+        label: '第 2 步角色演练',
         profileSettingKey: 'npcSandboxProfile',
         modelSettingKey: 'npcModel',
         profileSelectId: 'sd_npc_profile',
@@ -51,11 +64,12 @@ const ROLE_CONFIGS = [
         datalistId: 'sd_npc_models_list',
         fetchBtnId: 'sd_btn_fetch_npc_models',
         testBtnId: 'sd_btn_test_npc',
+        gotoApiBtnId: 'sd_btn_goto_api_npc',
         statusId: 'sd_npc_test_status',
     },
     {
         key: 'bookkeeper',
-        label: '前情整理',
+        label: '第 4 步旧楼整理',
         profileSettingKey: 'bookkeeperProfile',
         modelSettingKey: 'bookkeeperModel',
         profileSelectId: 'sd_bookkeeper_profile',
@@ -64,9 +78,18 @@ const ROLE_CONFIGS = [
         datalistId: 'sd_bookkeeper_models_list',
         fetchBtnId: 'sd_btn_fetch_bookkeeper_models',
         testBtnId: 'sd_btn_test_bookkeeper',
+        gotoApiBtnId: 'sd_btn_goto_api_bookkeeper',
         statusId: 'sd_bookkeeper_test_status',
     },
 ];
+
+/**
+ * Registers the pipeline dry-test runner callback (injected from `index.js` without circular imports).
+ * @param {(onProgress?: (msg: string) => void) => Promise<any>} fn
+ */
+export function setDryTestRunner(fn) {
+    dryTestRunner = typeof fn === 'function' ? fn : null;
+}
 
 /**
  * Escapes HTML entities safely for DOM rendering.
@@ -100,6 +123,29 @@ function uniqueModels(list) {
 }
 
 /**
+ * Formats a millisecond duration into human-friendly Chinese text.
+ * @param {number} ms
+ * @returns {string}
+ */
+function formatDuration(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '0ms';
+    if (n < 1000) return `${Math.round(n)}ms`;
+    return `${(n / 1000).toFixed(1)}s`;
+}
+
+/**
+ * Formats a timestamp to HH:MM:SS.
+ * @param {number} ts
+ * @returns {string}
+ */
+function formatClockTime(ts) {
+    const d = new Date(Number(ts) || Date.now());
+    const pad = (v) => String(v).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/**
  * Formats a test result message cleanly with latency when not already present.
  * @param {{ ok?: boolean, message?: string, error?: string, latencyMs?: number }} res
  * @returns {string}
@@ -128,9 +174,23 @@ function deriveApiName(baseUrl) {
 }
 
 /**
- * Sets inline box status styling (`ok` | `err` | `info` | `none`).
+ * Shortens a route label or model name for the compact top pipeline bar.
+ * @param {string} label
+ * @returns {string}
+ */
+function compactFlowModel(label) {
+    const raw = String(label || '').trim();
+    if (!raw) return '酒馆默认';
+    const parts = raw.split('/').map((s) => s.trim()).filter(Boolean);
+    const tail = parts.length > 1 ? parts[parts.length - 1] : raw;
+    if (tail.length <= 16) return tail;
+    return `${tail.slice(0, 15)}…`;
+}
+
+/**
+ * Sets inline status box styling (`ok` | `err` | `warn` | `info` | `none`).
  * @param {HTMLElement|null} el
- * @param {'ok'|'err'|'info'|'none'} state
+ * @param {'ok'|'err'|'warn'|'info'|'none'} state
  * @param {string} text
  * @param {string} baseClass
  */
@@ -142,7 +202,13 @@ function setStatusBox(el, state, text, baseClass = 'sd-inline-status') {
         el.className = baseClass;
         return;
     }
-    const cls = state === 'ok' ? 'sd-status-ok' : state === 'err' ? 'sd-status-err' : 'sd-status-info';
+    const cls = state === 'ok'
+        ? 'sd-status-ok'
+        : state === 'err'
+            ? 'sd-status-err'
+            : state === 'warn'
+                ? 'sd-status-warn'
+                : 'sd-status-info';
     el.className = `${baseClass} ${cls}`;
     el.textContent = text;
     el.style.display = 'block';
@@ -170,7 +236,76 @@ function formatEffortLabel(effort) {
 function formatSkipReason(reason) {
     if (reason === 'disabled') return '已关闭';
     if (reason === 'yielded_to_stepped_thinking') return '已避让 Stepped Thinking';
+    if (reason === 'no_director_nomination') return '等待导演召唤（本轮未点名）';
     return reason || '已跳过';
+}
+
+/**
+ * Translates NPC target source code to plain Chinese.
+ * @param {string} source
+ * @returns {string}
+ */
+function formatNpcSource(source) {
+    if (source === 'director') return '第 1 步导演提名';
+    if (source === 'roster') return '手动指定角色';
+    if (source === 'auto') return '自动识别出场角色';
+    return '无目标';
+}
+
+/**
+ * Translates injection verification method into badge text + class + optional advice.
+ * @param {object} trace
+ * @returns {{ cls: string, label: string, advice: string }}
+ */
+function describeInjectionStatus(trace) {
+    const method = String(trace?.injectionMethod || '');
+    if (trace?.type === 'dry_test' || method === 'dry_test_only') {
+        return {
+            cls: 'sd-badge-synergy',
+            label: '试跑预览（未发送消息，仅预览剧本备忘）',
+            advice: '',
+        };
+    }
+    if (trace?.injectionVerified) {
+        if (method === 'core_chat_direct') {
+            return {
+                cls: 'sd-badge-ok',
+                label: '已确认送达主笔请求（直插兼容模式）',
+                advice: '',
+            };
+        }
+        if (method === 'prompt_ready_splice') {
+            return {
+                cls: 'sd-badge-ok',
+                label: '已确认送达主笔请求（直插兜底）',
+                advice: '',
+            };
+        }
+        return {
+            cls: 'sd-badge-ok',
+            label: '已确认送达主笔请求（扩展提示词）',
+            advice: '',
+        };
+    }
+    if (method === 'unverified_suggest_compat' || (trace?.briefChars > 0 && method !== 'pending')) {
+        return {
+            cls: 'sd-badge-warn',
+            label: '未确认送达主笔请求',
+            advice: '当前酒馆或预设可能未读取扩展提示词，建议切到「兼容与高级」开启「类酒馆直插兼容模式」。',
+        };
+    }
+    if (method === 'pending') {
+        return {
+            cls: 'sd-badge-muted',
+            label: '等待主笔请求组装中',
+            advice: '',
+        };
+    }
+    return {
+        cls: 'sd-badge-muted',
+        label: '本轮无额外剧本备忘',
+        advice: '',
+    };
 }
 
 /**
@@ -184,14 +319,14 @@ function formatDirectorError(err, refused) {
     if (refused) {
         if (!raw || raw === 'empty') return '模型返回了空白内容';
         if (raw === 'soft_refusal_prefix' || raw === 'policy_boilerplate') {
-            return '模型触发内容审核拒绝回答（可在“高级：其他插件兼容与虚构创作说明”里补充创作说明，或更换模型）';
+            return '模型触发内容审核拒绝回答（可在「兼容与高级」补充虚构创作说明，或换一个模型）';
         }
         if (raw.startsWith('blocked:')) {
             return `模型内容审核拦截（${raw.slice(8)}）`;
         }
         return `模型拒绝回答（${raw}）`;
     }
-    if (!raw || raw === 'director_failed') return '接口没有返回有效结果，请点设置面板中的“测试”排查连接';
+    if (!raw || raw === 'director_failed') return '接口没有返回有效结果，请在「流水线」对应卡片点“测试”排查连接';
     if (raw === 'timeout') return '请求超时（接口响应太慢，建议换更快的模型或降低思考深度）';
     if (raw === 'aborted') return '已手动跳过或中断';
     if (raw === 'missing_st_context') return '酒馆尚未初始化完成';
@@ -212,6 +347,136 @@ async function loadSettingsHtml() {
         throw new Error(`加载 settings.html 失败 (${resp.status})`);
     }
     return await resp.text();
+}
+
+/**
+ * Switches the active settings studio tab (`pipeline` | `logs` | `apis` | `advanced`).
+ * @param {string} tabName
+ */
+export function switchTab(tabName) {
+    if (typeof document === 'undefined') return;
+    const target = TAB_KEYS.includes(tabName) ? tabName : 'pipeline';
+    activeTab = target;
+
+    for (const key of TAB_KEYS) {
+        const btn = document.getElementById(`sd_tab_btn_${key}`);
+        const panel = document.getElementById(`sd_tab_panel_${key}`);
+        const isOn = key === target;
+        if (btn) {
+            btn.className = isOn ? 'sd-tab-btn sd-tab-active' : 'sd-tab-btn';
+            btn.setAttribute('aria-selected', isOn ? 'true' : 'false');
+        }
+        if (panel) {
+            panel.style.display = isOn ? 'block' : 'none';
+        }
+    }
+
+    if (target === 'logs') {
+        renderRunLogs();
+    } else if (target === 'advanced') {
+        refreshEcosystemBadges();
+    }
+}
+
+/**
+ * Renders the top live horizontal pipeline flow bar (`① 导演 → ② 角色 → ③ 正文 → ④ 整理`).
+ */
+export function renderFlowBar() {
+    if (typeof document === 'undefined') return;
+    const bar = document.getElementById('sd_flow_bar');
+    if (!bar) return;
+
+    const s = getSettings();
+    const mainModel = getCurrentTavernModelName();
+    const mainOverrideFirst = s.enableRole2Override && s.role2ModelOverride
+        ? String(s.role2ModelOverride).split(',')[0].trim()
+        : '';
+    const step3Full = mainOverrideFirst ? `临时:${mainOverrideFirst}` : mainModel;
+
+    const step1Full = describeRouteLabel(s.directorProfile, s.directorModel);
+    const step2Full = describeRouteLabel(s.npcSandboxProfile, s.npcModel);
+    const step4Full = describeRouteLabel(s.bookkeeperProfile, s.bookkeeperModel);
+
+    const nodes = [
+        {
+            step: '① 导演',
+            active: Boolean(s.enableRole1Director),
+            model: s.enableRole1Director ? compactFlowModel(step1Full) : '已关闭',
+            title: s.enableRole1Director ? `第 1 步导演策划：${step1Full}` : '第 1 步导演策划已关闭',
+            cls: s.enableRole1Director ? 'sd-flow-node' : 'sd-flow-node sd-flow-node-off',
+        },
+        {
+            step: '② 角色',
+            active: Boolean(s.enableNpcSandbox),
+            model: s.enableNpcSandbox ? compactFlowModel(step2Full) : '已关闭',
+            title: s.enableNpcSandbox ? `第 2 步角色演练：${step2Full}` : '第 2 步角色演练已关闭',
+            cls: s.enableNpcSandbox ? 'sd-flow-node' : 'sd-flow-node sd-flow-node-off',
+        },
+        {
+            step: '③ 正文',
+            active: true,
+            model: compactFlowModel(step3Full),
+            title: `第 3 步主笔写正文：${step3Full}`,
+            cls: 'sd-flow-node sd-flow-node-main',
+        },
+        {
+            step: '④ 整理',
+            active: Boolean(s.enableContextDetox),
+            model: s.enableContextDetox
+                ? (s.enableAsyncBookkeeper ? compactFlowModel(step4Full) : `${compactFlowModel(step4Full)}·手动`)
+                : '已关闭',
+            title: s.enableContextDetox
+                ? `第 4 步旧楼整理（${s.enableAsyncBookkeeper ? '写完后自动' : '仅手动'}）：${step4Full}`
+                : '第 4 步旧楼整理已关闭',
+            cls: s.enableContextDetox ? 'sd-flow-node sd-flow-node-post' : 'sd-flow-node sd-flow-node-off',
+        },
+    ];
+
+    bar.innerHTML = nodes.map((n, idx) => (
+        `${idx > 0 ? '<span class="sd-flow-arrow" aria-hidden="true">→</span>' : ''}`
+        + `<div class="${n.cls}" title="${escapeHtml(n.title)}">`
+        + `<span class="sd-flow-step">${escapeHtml(n.step)}</span>`
+        + `<span class="sd-flow-model">${escapeHtml(n.model)}</span>`
+        + '</div>'
+    )).join('');
+
+    const mainModelEl = document.getElementById('sd_main_model_name');
+    if (mainModelEl) {
+        mainModelEl.textContent = mainModel;
+    }
+}
+
+/**
+ * Syncs step cards' collapsed / dimmed state based on their enable checkboxes.
+ */
+function syncStepCardVisibility() {
+    const s = getSettings();
+
+    const toggleCard = (cardId, bodyId, enabled) => {
+        const card = document.getElementById(cardId);
+        const body = document.getElementById(bodyId);
+        if (card) {
+            card.classList.toggle('sd-step-disabled', !enabled);
+        }
+        if (body) {
+            body.style.display = enabled ? 'block' : 'none';
+        }
+    };
+
+    toggleCard('sd_step1_card', 'sd_step1_body', Boolean(s.enableRole1Director));
+    toggleCard('sd_step2_card', 'sd_step2_body', Boolean(s.enableNpcSandbox));
+    toggleCard('sd_cadence_card', 'sd_cadence_body', Boolean(s.enableCadenceTelemetry));
+    toggleCard('sd_step4_card', 'sd_step4_body', Boolean(s.enableContextDetox));
+
+    const role2Body = document.getElementById('sd_role2_body');
+    if (role2Body) {
+        role2Body.style.display = s.enableRole2Override ? 'block' : 'none';
+    }
+
+    const recTip = document.getElementById('sd_rec_tip');
+    if (recTip) {
+        recTip.style.display = s.hideRecommendationTip ? 'none' : 'flex';
+    }
 }
 
 /**
@@ -273,7 +538,7 @@ export function renderCustomApiList() {
     if (apis.length === 0) {
         container.innerHTML = `
             <div class="sd-empty-tip">
-                如果不想跟酒馆共用同一个模型，可以点上方按钮添加中转站 / DeepSeek / OpenRouter / 本地反代等 OpenAI 兼容接口。
+                目前还没有添加自定义 API。点上方「+ 添加自定义 API」可接入中转站 / DeepSeek / OpenRouter / 本地反代；不添加也可以直接使用酒馆当前接口。
             </div>
         `;
         return;
@@ -505,6 +770,263 @@ function populateProfileSelects() {
 }
 
 /**
+ * Returns normalized run history list sorted newest-first (up to 5 runs).
+ * @returns {Array<object>}
+ */
+function getSortedTraceHistory() {
+    const raw = getTraceHistory();
+    const list = Array.isArray(raw) && raw.length > 0
+        ? raw.slice()
+        : (getLastTrace() ? [getLastTrace()] : []);
+    return list
+        .filter((item) => item && typeof item === 'object')
+        .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0))
+        .slice(0, 5);
+}
+
+/**
+ * Renders Tab 2 Run Logs (recent 5 runs, per-step outputs, full brief text, bookkeeper log, and saved notes).
+ */
+export function renderRunLogs() {
+    if (typeof document === 'undefined') return;
+    const selectorEl = document.getElementById('sd_log_selector');
+    const detailEl = document.getElementById('sd_log_detail');
+    const bkEl = document.getElementById('sd_bookkeeper_log_box');
+    const notesSummaryEl = document.getElementById('sd_notes_summary');
+    const notesListEl = document.getElementById('sd_notes_list');
+
+    const history = getSortedTraceHistory();
+
+    if (selectorEl) {
+        selectorEl.innerHTML = '';
+        if (history.length === 0) {
+            const opt = document.createElement('option');
+            opt.value = '0';
+            opt.textContent = '暂无运行记录（发送消息或点“试跑写前步骤”后立即显示）';
+            selectorEl.appendChild(opt);
+            selectedLogIndex = 0;
+        } else {
+            if (selectedLogIndex >= history.length || selectedLogIndex < 0) {
+                selectedLogIndex = 0;
+            }
+            history.forEach((tr, idx) => {
+                const opt = document.createElement('option');
+                opt.value = String(idx);
+                const kind = tr.type === 'dry_test' ? '试跑预览' : '实战回合';
+                const dur = tr.totalDurationMs ? ` · 耗时 ${formatDuration(tr.totalDurationMs)}` : '';
+                const chars = tr.briefChars > 0 ? ` · 备忘 ${tr.briefChars} 字` : ' · 无备忘';
+                opt.textContent = `#${idx + 1} [${kind}] ${formatClockTime(tr.ts)}${dur}${chars}`;
+                selectorEl.appendChild(opt);
+            });
+            selectorEl.value = String(selectedLogIndex);
+        }
+    }
+
+    if (detailEl) {
+        if (history.length === 0) {
+            detailEl.innerHTML = `
+                <div class="sd-empty-tip">
+                    当前聊天还没有运行记录。你可以在「流水线」页点最下方的<strong>「试跑写前步骤」</strong>按钮，不用发消息就能马上看到每一步的实际模型、耗时和产出内容。
+                </div>
+            `;
+        } else {
+            const tr = history[selectedLogIndex] || history[0];
+            const kindLabel = tr.type === 'dry_test' ? '试跑预览' : '实战回合';
+            const totalMs = Number(tr.totalDurationMs)
+                || ((Number(tr.director?.durationMs) || 0) + (Number(tr.npc?.durationMs) || 0));
+            const inj = describeInjectionStatus(tr);
+
+            const parts = [];
+
+            // Header summary + Injection Verification Badge
+            parts.push(`
+                <div class="sd-log-meta">
+                    <span class="sd-badge ${tr.type === 'dry_test' ? 'sd-badge-synergy' : 'sd-badge-ok'}">${kindLabel}</span>
+                    <span>时间：${escapeHtml(formatClockTime(tr.ts))}</span>
+                    <span>总耗时：${escapeHtml(formatDuration(totalMs))}</span>
+                    <span class="sd-badge ${inj.cls}">${escapeHtml(inj.label)}</span>
+                </div>
+            `);
+            if (inj.advice) {
+                parts.push(`<div class="sd-inline-status sd-status-warn">${escapeHtml(inj.advice)}</div>`);
+            }
+
+            // Step 1: Director
+            const dir = tr.director || {};
+            const dirModel = dir.routeLabel || dir.resolvedModel || '未记录';
+            let dirBadge = '<span class="sd-badge sd-badge-muted">未运行</span>';
+            const dirRows = [];
+            if (dir.refused) {
+                dirBadge = '<span class="sd-badge sd-badge-danger">被拒答</span>';
+                dirRows.push(`<div class="sd-trace-error">${escapeHtml(formatDirectorError(dir.error, true))}</div>`);
+            } else if (dir.error) {
+                dirBadge = '<span class="sd-badge sd-badge-danger">调用失败</span>';
+                dirRows.push(`<div class="sd-trace-error">${escapeHtml(formatDirectorError(dir.error, false))}</div>`);
+            } else if (dir.skipped) {
+                dirBadge = `<span class="sd-badge sd-badge-muted">已跳过（${escapeHtml(formatSkipReason(dir.reason))}）</span>`;
+            } else if (dir.plan) {
+                const actLabel = dir.plan.action === 'write_now' ? '直接开写' : '已生成剧情建议';
+                dirBadge = `<span class="sd-badge sd-badge-ok">${actLabel}</span>`;
+                if (dir.plan.plot_direction) {
+                    dirRows.push(`<div><strong>本轮剧情走向：</strong>${escapeHtml(dir.plan.plot_direction)}</div>`);
+                }
+                if (dir.plan.reason) {
+                    dirRows.push(`<div><strong>策划依据：</strong>${escapeHtml(dir.plan.reason)}</div>`);
+                }
+                if (Array.isArray(dir.plan.canon_and_lore_facts) && dir.plan.canon_and_lore_facts.length > 0) {
+                    dirRows.push(
+                        `<div><strong>设定与后果核对：</strong><ul>${dir.plan.canon_and_lore_facts.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul></div>`,
+                    );
+                }
+                if (Array.isArray(dir.plan.verbatim_callbacks) && dir.plan.verbatim_callbacks.length > 0) {
+                    dirRows.push(
+                        `<div><strong>旧剧情呼应：</strong><ul>${dir.plan.verbatim_callbacks.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul></div>`,
+                    );
+                }
+                if (dir.plan.conflict_hard_bone) {
+                    dirRows.push(`<div><strong>保持冲突张力：</strong>${escapeHtml(dir.plan.conflict_hard_bone)}</div>`);
+                }
+                if (Array.isArray(dir.plan.blind_npcs) && dir.plan.blind_npcs.length > 0) {
+                    const names = dir.plan.blind_npcs.map((n) => n.name).filter(Boolean).join('、');
+                    dirRows.push(`<div><strong>提名演练角色：</strong>${escapeHtml(names)}</div>`);
+                }
+            }
+
+            parts.push(`
+                <div class="sd-log-card">
+                    <div class="sd-log-card-head">
+                        <strong>① 导演策划</strong>
+                        <div>${dirBadge}</div>
+                    </div>
+                    <div class="sd-trace-muted">调用模型：${escapeHtml(dirModel)} ｜ 耗时：${escapeHtml(formatDuration(dir.durationMs))}</div>
+                    <div class="sd-log-kv">${dirRows.join('') || '<span class="sd-trace-muted">无输出</span>'}</div>
+                </div>
+            `);
+
+            // Step 2: NPC Reaction Rehearsal
+            const npc = tr.npc || {};
+            const npcModel = npc.routeLabel || npc.resolvedModel || '未记录';
+            const impulses = Array.isArray(npc.impulses) ? npc.impulses : [];
+            const npcErrors = Array.isArray(npc.errors) ? npc.errors.filter(Boolean) : [];
+            const targetNames = Array.isArray(npc.targetNames) ? npc.targetNames.filter(Boolean) : [];
+            let npcBadge = '<span class="sd-badge sd-badge-muted">未触发</span>';
+            if (npc.skipped) {
+                npcBadge = `<span class="sd-badge sd-badge-muted">已跳过（${escapeHtml(formatSkipReason(npc.reason))}）</span>`;
+            } else if (impulses.length > 0) {
+                npcBadge = `<span class="sd-badge sd-badge-ok">成功 ${impulses.length} 位</span>`;
+            } else if (npcErrors.length > 0 || npc.droppedCount > 0) {
+                npcBadge = `<span class="sd-badge sd-badge-danger">失败（${npc.droppedCount || npcErrors.length} 位）</span>`;
+            }
+
+            const npcRows = [];
+            if (npc.source && npc.source !== 'none') {
+                npcRows.push(
+                    `<div><strong>角色来源：</strong>${escapeHtml(formatNpcSource(npc.source))}${targetNames.length ? `（${escapeHtml(targetNames.join('、'))}）` : ''}</div>`,
+                );
+            }
+            if (impulses.length > 0) {
+                const listHtml = impulses.map((imp) => (
+                    `<li><strong>${escapeHtml(imp.name)}</strong>：`
+                    + `${escapeHtml(imp.gut_reaction || '')}`
+                    + (imp.blunt_line_or_action ? `<br /><em>脱口台词/动作：</em>${escapeHtml(imp.blunt_line_or_action)}` : '')
+                    + (imp.stubborn_bias ? `<br /><em>固执偏见：</em>${escapeHtml(imp.stubborn_bias)}` : '')
+                    + '</li>'
+                )).join('');
+                npcRows.push(`<ul>${listHtml}</ul>`);
+            }
+            if (npcErrors.length > 0) {
+                npcRows.push(`<div class="sd-trace-error">失败原因：${escapeHtml(npcErrors.join('；'))}</div>`);
+            } else if (npc.droppedCount > 0 && impulses.length === 0) {
+                npcRows.push(`<div class="sd-trace-warn">有 ${npc.droppedCount} 位角色演练未返回有效内容，已自动忽略。</div>`);
+            }
+
+            parts.push(`
+                <div class="sd-log-card">
+                    <div class="sd-log-card-head">
+                        <strong>② 角色独立演练</strong>
+                        <div>${npcBadge}</div>
+                    </div>
+                    <div class="sd-trace-muted">调用模型：${escapeHtml(npcModel)} ｜ 耗时：${escapeHtml(formatDuration(npc.durationMs))}</div>
+                    <div class="sd-log-kv">${npcRows.join('') || '<span class="sd-trace-muted">本轮未产出角色独立反应</span>'}</div>
+                </div>
+            `);
+
+            // Local Cadence Check
+            const cad = tr.cadence;
+            if (cad) {
+                const dirs = Array.isArray(cad.positiveDirectives) ? cad.positiveDirectives : [];
+                parts.push(`
+                    <div class="sd-log-card">
+                        <div class="sd-log-card-head">
+                            <strong>本地防套路与节奏检查（0ms 免费）</strong>
+                            <span class="sd-badge ${dirs.length > 0 ? 'sd-badge-synergy' : 'sd-badge-muted'}">${dirs.length > 0 ? `生成 ${dirs.length} 条提示` : '节奏正常'}</span>
+                        </div>
+                        <div>${escapeHtml(cad.summaryLine || '暂无足够历史楼层')}</div>
+                        ${dirs.length > 0 ? `<div class="sd-log-kv"><ul>${dirs.map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul></div>` : ''}
+                    </div>
+                `);
+            }
+
+            // Step 3: Exact Brief Sent to Main Writer
+            const briefText = String(tr.briefText || '');
+            const briefLen = briefText.length || Number(tr.briefChars) || 0;
+            const mainLabel = tr.mainModelLabel || getCurrentTavernModelName();
+            parts.push(`
+                <div class="sd-log-card">
+                    <div class="sd-log-card-head">
+                        <strong>③ 送给主笔的完整「剧本备忘」原文（${briefLen} 字）</strong>
+                        ${briefText ? '<button type="button" class="menu_button sd-mini-btn" data-action="copy-brief">复制全文</button>' : ''}
+                    </div>
+                    <div class="sd-trace-muted">主笔模型：${escapeHtml(mainLabel)}${tr.onstageOverride?.model ? `（本轮临时切换为：${escapeHtml(tr.onstageOverride.model)}）` : ''}</div>
+                    ${briefText
+                        ? `<details open><summary>展开/收起完整原文</summary><textarea class="sd-log-brief-text text_pole" readonly rows="8">${escapeHtml(briefText)}</textarea></details>`
+                        : '<div class="sd-trace-muted">本轮未生成剧本备忘（主笔按原样回复）。</div>'}
+                </div>
+            `);
+
+            detailEl.innerHTML = parts.join('');
+        }
+    }
+
+    // Step 4: Last Bookkeeper Trace
+    if (bkEl) {
+        const bk = getLastBookkeeperTrace();
+        if (!bk) {
+            bkEl.innerHTML = '<span class="sd-trace-muted">本聊天暂无第 4 步后台旧楼整理记录（默认关闭，开启后且达到旧楼阈值才会运行）。</span>';
+        } else {
+            const triggerText = bk.trigger === 'manual' ? '手动整理' : '写完后后台自动';
+            const statusCls = bk.error ? 'sd-text-err' : 'sd-text-ok';
+            const statusLine = bk.error
+                ? `失败：${bk.error}`
+                : `新增 ${bk.processed ?? 0} 条笔记，剩余待整理 ${bk.remaining ?? 0} 条`;
+            bkEl.innerHTML = `
+                <div><strong>最近一次：</strong>${escapeHtml(formatClockTime(bk.ts))}（${escapeHtml(triggerText)}）</div>
+                <div><strong>调用模型：</strong>${escapeHtml(bk.modelLabel || '未知')} ｜ <strong>耗时：</strong>${escapeHtml(formatDuration(bk.durationMs))}</div>
+                <div class="${statusCls}"><strong>结果：</strong>${escapeHtml(statusLine)}</div>
+            `;
+        }
+    }
+
+    // Saved Notes List
+    const entries = getAllDetoxEntries();
+    if (notesSummaryEl) {
+        notesSummaryEl.textContent = `查看已整理的旧楼笔记（${entries.length} 条）`;
+    }
+    if (notesListEl) {
+        if (entries.length === 0) {
+            notesListEl.innerHTML = '<div class="sd-trace-muted">当前聊天暂无已整理的旧楼笔记。</div>';
+        } else {
+            notesListEl.innerHTML = entries.map((e, idx) => `
+                <div class="sd-note-item">
+                    <div class="sd-note-time">#${idx + 1} · 整理于 ${escapeHtml(formatClockTime(e.ts))}</div>
+                    <div>${escapeHtml(e.summary)}</div>
+                </div>
+            `).join('');
+        }
+    }
+}
+
+/**
  * Synchronizes extension & per-chat settings onto DOM inputs.
  */
 export function syncSettingsToDom() {
@@ -528,6 +1050,7 @@ export function syncSettingsToDom() {
     setValue('sd_chat_override', store.chat_enabled === true ? 'on' : store.chat_enabled === false ? 'off' : 'default');
 
     setChecked('sd_enable_role1', settings.enableRole1Director);
+    setValue('sd_director_mode', settings.directorMode || 'always');
     setValue('sd_director_effort', settings.directorThinkingEffort ?? '');
     setValue('sd_posture', settings.delegationPosture || 'balanced');
     setChecked('sd_scan_wi', settings.scanUntriggeredWorldInfo);
@@ -552,10 +1075,13 @@ export function syncSettingsToDom() {
     setValue('sd_cadence_window', settings.cadenceWindow);
 
     setChecked('sd_enable_npc', settings.enableNpcSandbox);
+    setValue('sd_npc_mode', settings.npcMode || 'always');
     setValue('sd_max_npc', settings.maxNpcAgents);
+    setValue('sd_npc_roster_hint', settings.npcRosterHint || '');
     setValue('sd_npc_effort', settings.npcThinkingEffort ?? '');
     setValue('sd_max_concurrency', settings.maxConcurrency);
 
+    setChecked('sd_direct_core_inject', settings.directCoreChatInject);
     setChecked('sd_yield_stepped', settings.autoYieldSteppedThinking);
     setChecked('sd_yield_amily2', settings.autoYieldAmily2Detox);
     setValue('sd_custom_framing', settings.customFramingNote);
@@ -572,10 +1098,14 @@ export function syncSettingsToDom() {
         statusBadge.textContent = active ? '当前聊天：已开启' : '当前聊天：已关闭';
         statusBadge.className = `sd-badge ${active ? 'sd-badge-ok' : 'sd-badge-muted'}`;
     }
+
+    syncStepCardVisibility();
+    renderFlowBar();
+    renderRunLogs();
 }
 
 /**
- * Refreshes live Ecosystem compatibility badges inside settings drawer in plain Chinese.
+ * Refreshes live Ecosystem compatibility badges inside Tab 4 in plain Chinese.
  */
 export function refreshEcosystemBadges() {
     if (typeof document === 'undefined') return;
@@ -610,15 +1140,15 @@ export function refreshEcosystemBadges() {
             ? (settings.autoYieldSteppedThinking ? 'sd-badge-warn' : 'sd-badge-danger')
             : 'sd-badge-muted';
         const stText = eco.steppedThinking.enabled
-            ? (settings.autoYieldSteppedThinking ? 'Stepped Thinking（已自动暂停剧情策划）' : 'Stepped Thinking（注意：可能会重复前置思考）')
+            ? (settings.autoYieldSteppedThinking ? 'Stepped Thinking（已自动暂停第 1 步导演）' : 'Stepped Thinking（注意：可能会重复前置思考）')
             : 'Stepped Thinking（未开启）';
         badges.push({ label: stText, cls: stCls });
     }
     if (eco.amily2?.present) {
         const amCls = settings.autoYieldAmily2Detox ? 'sd-badge-warn' : 'sd-badge-danger';
         const amText = settings.autoYieldAmily2Detox
-            ? 'Amily2（已自动暂停旧剧情精简）'
-            : 'Amily2（注意：可能与旧剧情精简重叠）';
+            ? 'Amily2（已自动暂停第 4 步旧楼整理）'
+            : 'Amily2（注意：可能与第 4 步旧楼整理重叠）';
         badges.push({ label: amText, cls: amCls });
     }
 
@@ -629,6 +1159,51 @@ export function refreshEcosystemBadges() {
     container.innerHTML = badges
         .map((b) => `<span class="sd-badge ${b.cls}">${escapeHtml(b.label)}</span>`)
         .join('');
+}
+
+/**
+ * Triggers the pipeline dry-test preview from either Pipeline tab or Run Logs tab.
+ */
+async function triggerDryTest() {
+    const btnMain = document.getElementById('sd_btn_dry_test');
+    const btnLogs = document.getElementById('sd_btn_run_dry_from_logs');
+    const statusEl = document.getElementById('sd_dry_test_status');
+
+    let runner = dryTestRunner;
+    if (!runner) {
+        try {
+            const mod = await import('../index.js');
+            if (typeof mod?.runPipelineDryTest === 'function') {
+                runner = mod.runPipelineDryTest;
+                dryTestRunner = runner;
+            }
+        } catch {
+            // Fall through to error notice.
+        }
+    }
+
+    if (!runner) {
+        setStatusBox(statusEl, 'err', '试跑模块尚未就绪，请刷新页面后重试');
+        return;
+    }
+
+    if (btnMain) btnMain.disabled = true;
+    if (btnLogs) btnLogs.disabled = true;
+    setStatusBox(statusEl, 'info', '正在试跑写前步骤（不发消息、不改聊天记录）...');
+
+    try {
+        await runner((msg) => {
+            if (msg) setStatusBox(statusEl, 'info', msg);
+        });
+        selectedLogIndex = 0;
+        setStatusBox(statusEl, 'ok', '试跑完成，已切换到「运行记录」查看实际产出');
+        switchTab('logs');
+    } catch (err) {
+        setStatusBox(statusEl, 'err', `试跑失败：${err?.message || err}`);
+    } finally {
+        if (btnMain) btnMain.disabled = false;
+        if (btnLogs) btnLogs.disabled = false;
+    }
 }
 
 /**
@@ -875,7 +1450,7 @@ function bindCustomApiEvents() {
 }
 
 /**
- * Binds profile selector, model input/dropdown, model fetch, and connection test for all 3 assistants.
+ * Binds profile selector, model input/dropdown, model fetch, jump-to-API, and connection test for all 3 steps.
  */
 function bindRoleSelectorEvents() {
     for (const role of ROLE_CONFIGS) {
@@ -884,7 +1459,17 @@ function bindRoleSelectorEvents() {
         const modelSelectEl = document.getElementById(role.modelSelectId);
         const fetchBtn = document.getElementById(role.fetchBtnId);
         const testBtn = document.getElementById(role.testBtnId);
+        const gotoApiBtn = document.getElementById(role.gotoApiBtnId);
         const statusEl = document.getElementById(role.statusId);
+
+        if (gotoApiBtn) {
+            gotoApiBtn.addEventListener('click', () => {
+                switchTab('apis');
+                if (getCustomApis().length === 0) {
+                    openApiForm(null);
+                }
+            });
+        }
 
         if (profileEl) {
             profileEl.addEventListener('change', () => {
@@ -893,6 +1478,7 @@ function bindRoleSelectorEvents() {
                 saveSettings();
                 setStatusBox(statusEl, 'none', '');
                 syncRoleModelControls(role, getAvailableConnectionProfiles());
+                renderFlowBar();
             });
         }
 
@@ -906,6 +1492,7 @@ function bindRoleSelectorEvents() {
                     const hasOpt = Array.from(modelSelectEl.options).some((o) => o.value === val);
                     modelSelectEl.value = hasOpt ? val : '';
                 }
+                renderFlowBar();
             };
             modelInputEl.addEventListener('input', onModelChange);
             modelInputEl.addEventListener('change', onModelChange);
@@ -918,6 +1505,7 @@ function bindRoleSelectorEvents() {
                 const s = getSettings();
                 s[role.modelSettingKey] = modelSelectEl.value;
                 saveSettings();
+                renderFlowBar();
             });
         }
 
@@ -979,11 +1567,111 @@ function bindRoleSelectorEvents() {
 }
 
 /**
+ * Binds tab navigation, run log selector, copy brief, and notes viewer events.
+ */
+function bindStudioNavigationAndLogEvents() {
+    for (const key of TAB_KEYS) {
+        const btn = document.getElementById(`sd_tab_btn_${key}`);
+        if (btn) {
+            btn.addEventListener('click', () => switchTab(key));
+        }
+    }
+
+    const hideRecBtn = document.getElementById('sd_btn_hide_rec_tip');
+    if (hideRecBtn) {
+        hideRecBtn.addEventListener('click', () => {
+            const s = getSettings();
+            s.hideRecommendationTip = true;
+            saveSettings();
+            syncStepCardVisibility();
+        });
+    }
+
+    const dryTestBtn = document.getElementById('sd_btn_dry_test');
+    if (dryTestBtn) {
+        dryTestBtn.addEventListener('click', () => void triggerDryTest());
+    }
+
+    const dryTestFromLogsBtn = document.getElementById('sd_btn_run_dry_from_logs');
+    if (dryTestFromLogsBtn) {
+        dryTestFromLogsBtn.addEventListener('click', () => void triggerDryTest());
+    }
+
+    const logSelector = document.getElementById('sd_log_selector');
+    if (logSelector) {
+        logSelector.addEventListener('change', () => {
+            selectedLogIndex = Math.max(0, parseInt(logSelector.value, 10) || 0);
+            renderRunLogs();
+        });
+    }
+
+    const refreshLogsBtn = document.getElementById('sd_btn_refresh_logs');
+    if (refreshLogsBtn) {
+        refreshLogsBtn.addEventListener('click', () => renderRunLogs());
+    }
+
+    const viewNotesBtn = document.getElementById('sd_btn_view_notes');
+    if (viewNotesBtn) {
+        viewNotesBtn.addEventListener('click', () => {
+            switchTab('logs');
+            const notesDetails = document.getElementById('sd_notes_details');
+            if (notesDetails) {
+                notesDetails.open = true;
+                notesDetails.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+            }
+        });
+    }
+
+    const logDetailEl = document.getElementById('sd_log_detail');
+    if (logDetailEl) {
+        logDetailEl.addEventListener('click', async (event) => {
+            const btn = event.target?.closest?.('button[data-action="copy-brief"]');
+            if (!btn) return;
+            const history = getSortedTraceHistory();
+            const tr = history[selectedLogIndex] || history[0];
+            const text = String(tr?.briefText || '');
+            if (!text) return;
+
+            try {
+                if (globalThis.navigator?.clipboard?.writeText) {
+                    await globalThis.navigator.clipboard.writeText(text);
+                } else {
+                    const ta = logDetailEl.querySelector('.sd-log-brief-text');
+                    if (ta) {
+                        ta.select();
+                        document.execCommand?.('copy');
+                    }
+                }
+                const oldText = btn.textContent;
+                btn.textContent = '已复制';
+                setTimeout(() => {
+                    btn.textContent = oldText || '复制全文';
+                }, 1500);
+            } catch {
+                btn.textContent = '请手动选中复制';
+            }
+        });
+    }
+
+    const resetBtn = document.getElementById('sd_btn_reset_settings');
+    const resetStatusEl = document.getElementById('sd_reset_status');
+    if (resetBtn) {
+        resetBtn.addEventListener('click', () => {
+            resetSettingsToDefault();
+            syncSettingsToDom();
+            refreshEcosystemBadges();
+            setStatusBox(resetStatusEl, 'ok', '已恢复默认配置（你添加的自定义 API 均已完整保留）');
+        });
+    }
+}
+
+/**
  * Binds all settings inputs and action buttons once after settings HTML is mounted.
  */
 function bindSettingsEvents() {
     if (typeof document === 'undefined') return;
 
+    bindStudioNavigationAndLogEvents();
     bindCustomApiEvents();
     bindRoleSelectorEvents();
 
@@ -999,13 +1687,14 @@ function bindSettingsEvents() {
         });
     };
 
-    const bindValue = (id, key, transform = (v) => v) => {
+    const bindValue = (id, key, transform = (v) => v, onAfter = null) => {
         const el = document.getElementById(id);
         if (!el) return;
         const handler = () => {
             const s = getSettings();
             s[key] = transform(el.value);
             saveSettings();
+            if (typeof onAfter === 'function') onAfter();
         };
         el.addEventListener('change', handler);
         if (el.tagName === 'TEXTAREA' || el.type === 'text') {
@@ -1021,6 +1710,7 @@ function bindSettingsEvents() {
 
     bindCheckbox('sd_enabled', 'enabled');
     bindCheckbox('sd_enable_role1', 'enableRole1Director');
+    bindValue('sd_director_mode', 'directorMode');
     bindValue('sd_director_effort', 'directorThinkingEffort');
     bindValue('sd_posture', 'delegationPosture');
     bindCheckbox('sd_scan_wi', 'scanUntriggeredWorldInfo');
@@ -1028,7 +1718,7 @@ function bindSettingsEvents() {
     bindValue('sd_max_brief_chars', 'maxBriefChars', toInt(400, 8000, 2800));
 
     bindCheckbox('sd_enable_role2', 'enableRole2Override');
-    bindValue('sd_role2_model', 'role2ModelOverride', (v) => String(v || '').trim());
+    bindValue('sd_role2_model', 'role2ModelOverride', (v) => String(v || '').trim(), renderFlowBar);
     bindValue('sd_role2_rotate', 'role2RotateEvery', toInt(0, 100, 0));
     bindValue('sd_role2_effort', 'role2ReasoningEffort');
 
@@ -1045,10 +1735,13 @@ function bindSettingsEvents() {
     bindValue('sd_cadence_window', 'cadenceWindow', toInt(2, 10, 4));
 
     bindCheckbox('sd_enable_npc', 'enableNpcSandbox');
+    bindValue('sd_npc_mode', 'npcMode');
     bindValue('sd_max_npc', 'maxNpcAgents', toInt(1, 3, 2));
+    bindValue('sd_npc_roster_hint', 'npcRosterHint', (v) => String(v || '').trim());
     bindValue('sd_npc_effort', 'npcThinkingEffort');
     bindValue('sd_max_concurrency', 'maxConcurrency', toInt(1, 4, 2));
 
+    bindCheckbox('sd_direct_core_inject', 'directCoreChatInject');
     bindCheckbox('sd_yield_stepped', 'autoYieldSteppedThinking');
     bindCheckbox('sd_yield_amily2', 'autoYieldAmily2Detox');
     bindValue('sd_custom_framing', 'customFramingNote');
@@ -1059,7 +1752,7 @@ function bindSettingsEvents() {
             const store = getChatStore();
             const val = chatOverrideEl.value;
             store.chat_enabled = val === 'on' ? true : val === 'off' ? false : null;
-            saveChatStore();
+            void saveChatStore();
             syncSettingsToDom();
         });
     }
@@ -1140,7 +1833,7 @@ function bindSettingsEvents() {
         clearBtn.addEventListener('click', () => {
             const store = getChatStore();
             store.detox_by_hash = {};
-            saveChatStore();
+            void saveChatStore();
             syncSettingsToDom();
             if (progressEl) {
                 progressEl.className = 'sd-hint';
@@ -1160,12 +1853,17 @@ function bindSettingsEvents() {
 
 /**
  * Mounts the settings drawer into SillyTavern `#extensions_settings2` (fallback `#extensions_settings`).
+ * @param {{ onRunDryTest?: (onProgress?: (msg: string) => void) => Promise<any> }} [options]
  */
-export async function initUi() {
+export async function initUi(options = {}) {
+    if (typeof options?.onRunDryTest === 'function') {
+        dryTestRunner = options.onRunDryTest;
+    }
     if (typeof document === 'undefined') return;
     if (document.getElementById('sd_settings_root')) {
         syncSettingsToDom();
         refreshEcosystemBadges();
+        switchTab(activeTab);
         return;
     }
 
@@ -1182,6 +1880,7 @@ export async function initUi() {
     bindSettingsEvents();
     syncSettingsToDom();
     refreshEcosystemBadges();
+    switchTab('pipeline');
 }
 
 /**
@@ -1267,20 +1966,20 @@ export async function showReviewPopup(briefText, trace) {
     if (trace?.director?.plan?.action) {
         metaLines.push(
             trace.director.plan.action === 'write_now'
-                ? '剧情策划：直接开写'
-                : '剧情策划：已整理剧情建议',
+                ? '第 1 步导演：直接开写'
+                : '第 1 步导演：已整理剧本备忘',
         );
     }
     if (trace?.npc?.impulses?.length) {
-        metaLines.push(`配角反应：${trace.npc.impulses.map((x) => x.name).join('、')}`);
+        metaLines.push(`第 2 步角色演练：${trace.npc.impulses.map((x) => x.name).join('、')}`);
     }
 
     wrapper.innerHTML = `
         <div class="sd-review-header">
-            <strong>${escapeHtml(EXT_DISPLAY_NAME)} · 开写前审核</strong>
-            <div class="sd-review-meta">${escapeHtml(metaLines.join(' · ') || '剧情建议已准备好')}</div>
+            <strong>${escapeHtml(EXT_DISPLAY_NAME)} · 开写前审核剧本备忘</strong>
+            <div class="sd-review-meta">${escapeHtml(metaLines.join(' · ') || '剧本备忘已准备好')}</div>
         </div>
-        <p class="sd-review-hint">你可以直接修改下面这段给正文模型的参考建议；点“跳过建议直接写”会不附带建议，直接让 AI 回复。</p>
+        <p class="sd-review-hint">你可以直接修改下面这段发给主笔模型的剧本备忘；点“跳过备忘直接写”将不附带参考，直接让主笔回复。</p>
         <textarea class="sd-review-textarea text_pole" rows="12"></textarea>
     `;
 
@@ -1290,7 +1989,7 @@ export async function showReviewPopup(briefText, trace) {
     const confirmType = ctx.POPUP_TYPE?.CONFIRM ?? 2;
     const result = await ctx.callGenericPopup(wrapper, confirmType, '', {
         okButton: '采用并开写',
-        cancelButton: '跳过建议直接写',
+        cancelButton: '跳过备忘直接写',
         wide: true,
         large: true,
     });
@@ -1325,47 +2024,105 @@ export function renderTraceCardOnMessage(mesId, trace) {
     }
 
     const hasDirectorError = Boolean(trace.director?.error || trace.director?.refused);
-    card.className = hasDirectorError ? 'sd-trace-card sd-trace-card-error' : 'sd-trace-card';
+    const hasNpcError = Array.isArray(trace.npc?.errors) && trace.npc.errors.length > 0;
+    card.className = (hasDirectorError || hasNpcError)
+        ? 'sd-trace-card sd-trace-card-error'
+        : 'sd-trace-card';
 
     const summaryChips = [];
     if (trace.director?.refused) {
-        summaryChips.push('剧情策划被拒答');
+        summaryChips.push('①导演被拒答');
     } else if (trace.director?.error) {
-        summaryChips.push('剧情策划失败');
+        summaryChips.push('①导演失败');
     } else if (trace.director?.plan?.action) {
+        const dur = trace.director.durationMs ? ` ${formatDuration(trace.director.durationMs)}` : '';
         summaryChips.push(
-            trace.director.plan.action === 'write_now' ? '策划：直接开写' : '策划：已给建议',
+            trace.director.plan.action === 'write_now' ? `①导演:直接开写${dur}` : `①导演:已给建议${dur}`,
         );
     } else if (trace.director?.skipped) {
-        summaryChips.push(`策划：${formatSkipReason(trace.director.reason)}`);
+        summaryChips.push(`①导演:${formatSkipReason(trace.director.reason)}`);
     }
 
-    if (trace.detox?.active) {
-        summaryChips.push(`旧楼精简：${(trace.detox.swappedCount || 0) + (trace.detox.reusedQvinkCount || 0)}楼`);
-    }
-    if (trace.cadence?.positiveDirectives?.length) {
-        summaryChips.push(`换节奏：${trace.cadence.positiveDirectives.length}条`);
-    }
     if (trace.npc?.impulses?.length) {
-        summaryChips.push(`配角：${trace.npc.impulses.map((x) => x.name).join('/')}`);
-    } else if (trace.npc?.droppedCount > 0) {
-        summaryChips.push(`配角：${trace.npc.droppedCount}位未生效`);
+        const dur = trace.npc.durationMs ? ` ${formatDuration(trace.npc.durationMs)}` : '';
+        summaryChips.push(`②角色:${trace.npc.impulses.map((x) => x.name).join('/')}${dur}`);
+    } else if (hasNpcError || trace.npc?.droppedCount > 0) {
+        summaryChips.push(`②角色:${trace.npc.droppedCount || trace.npc.errors.length}位失败`);
+    }
+
+    if (trace.cadence?.positiveDirectives?.length) {
+        summaryChips.push(`换节奏:${trace.cadence.positiveDirectives.length}条`);
+    }
+    if (trace.detox?.active) {
+        summaryChips.push(`旧楼替换:${(trace.detox.swappedCount || 0) + (trace.detox.reusedQvinkCount || 0)}楼`);
     }
     if (trace.onstageOverride?.model || trace.onstageOverride?.reasoningEffort) {
         const modelLabel = trace.onstageOverride.model || '原模型';
         const effortLabel = trace.onstageOverride.reasoningEffort
             ? `/${formatEffortLabel(trace.onstageOverride.reasoningEffort)}`
             : '';
-        summaryChips.push(`正文微调：${modelLabel}${effortLabel}`);
+        summaryChips.push(`③正文微调:${modelLabel}${effortLabel}`);
     }
 
+    const inj = describeInjectionStatus(trace);
     const bodyParts = [];
+
+    if (trace.briefChars > 0) {
+        bodyParts.push(
+            `<div class="sd-trace-row"><strong>送达验证：</strong><span class="sd-badge ${inj.cls}">${escapeHtml(inj.label)}</span>${inj.advice ? `<div class="sd-trace-warn">${escapeHtml(inj.advice)}</div>` : ''}</div>`,
+        );
+    }
 
     if (hasDirectorError) {
         const reasonText = formatDirectorError(trace.director.error, Boolean(trace.director.refused));
         bodyParts.push(
-            `<div class="sd-trace-row sd-trace-error"><strong>剧情策划未生效：</strong>${escapeHtml(reasonText)}<div class="sd-trace-muted">本轮正文已照常生成，可打开插件设置点“测试”检查接口或更换模型。</div></div>`,
+            `<div class="sd-trace-row sd-trace-error"><strong>① 导演策划未生效：</strong>${escapeHtml(reasonText)}<div class="sd-trace-muted">调用模型：${escapeHtml(trace.director.routeLabel || '未记录')} ｜ 本轮正文已照常生成，可打开插件设置点“测试”排查。</div></div>`,
         );
+    } else if (trace.director?.plan) {
+        const dirMeta = [
+            trace.director.routeLabel ? `模型：${trace.director.routeLabel}` : '',
+            trace.director.durationMs ? `耗时：${formatDuration(trace.director.durationMs)}` : '',
+        ].filter(Boolean).join(' ｜ ');
+        if (dirMeta) {
+            bodyParts.push(`<div class="sd-trace-row sd-trace-muted">① 导演策划（${escapeHtml(dirMeta)}）</div>`);
+        }
+        if (trace.director.plan.plot_direction) {
+            bodyParts.push(`<div class="sd-trace-row"><strong>本轮剧情走向：</strong>${escapeHtml(trace.director.plan.plot_direction)}</div>`);
+        }
+        if (trace.director.plan.reason) {
+            bodyParts.push(`<div class="sd-trace-row"><strong>策划说明：</strong>${escapeHtml(trace.director.plan.reason)}</div>`);
+        }
+        if (trace.director.plan.canon_and_lore_facts?.length) {
+            bodyParts.push(
+                `<div class="sd-trace-row"><strong>核对到的设定与后果：</strong><ul>${trace.director.plan.canon_and_lore_facts.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>`,
+            );
+        }
+        if (trace.director.plan.conflict_hard_bone) {
+            bodyParts.push(`<div class="sd-trace-row"><strong>保持的冲突张力：</strong>${escapeHtml(trace.director.plan.conflict_hard_bone)}</div>`);
+        }
+    }
+
+    if (trace.npc?.impulses?.length) {
+        const npcMeta = [
+            trace.npc.routeLabel ? `模型：${trace.npc.routeLabel}` : '',
+            trace.npc.durationMs ? `耗时：${formatDuration(trace.npc.durationMs)}` : '',
+            trace.npc.source && trace.npc.source !== 'none' ? formatNpcSource(trace.npc.source) : '',
+        ].filter(Boolean).join(' ｜ ');
+        const npcHtml = trace.npc.impulses.map((imp) => (
+            `<li><strong>${escapeHtml(imp.name)}</strong>：${escapeHtml(imp.gut_reaction)}`
+            + (imp.blunt_line_or_action ? ` ｜ <em>${escapeHtml(imp.blunt_line_or_action)}</em>` : '')
+            + '</li>'
+        )).join('');
+        bodyParts.push(
+            `<div class="sd-trace-row"><strong>② 角色独立反应</strong>${npcMeta ? ` <span class="sd-trace-muted">（${escapeHtml(npcMeta)}）</span>` : ''}：<ul>${npcHtml}</ul></div>`,
+        );
+    }
+    if (hasNpcError) {
+        bodyParts.push(
+            `<div class="sd-trace-row sd-trace-error"><strong>② 角色演练失败：</strong>${escapeHtml(trace.npc.errors.join('；'))}</div>`,
+        );
+    } else if (trace.npc?.droppedCount > 0) {
+        bodyParts.push(`<div class="sd-trace-row sd-trace-warn">有 ${trace.npc.droppedCount} 位角色演练失败或被拒答，已自动忽略。</div>`);
     }
 
     if (trace.cadence?.summaryLine) {
@@ -1376,30 +2133,8 @@ export function renderTraceCardOnMessage(mesId, trace) {
             `<div class="sd-trace-row"><strong>换节奏提示：</strong><ul>${trace.cadence.positiveDirectives.map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul></div>`,
         );
     }
-    if (trace.director?.plan?.reason) {
-        bodyParts.push(`<div class="sd-trace-row"><strong>策划说明：</strong>${escapeHtml(trace.director.plan.reason)}</div>`);
-    }
-    if (trace.director?.plan?.canon_and_lore_facts?.length) {
-        bodyParts.push(
-            `<div class="sd-trace-row"><strong>核对到的设定与后果：</strong><ul>${trace.director.plan.canon_and_lore_facts.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>`,
-        );
-    }
-    if (trace.director?.plan?.conflict_hard_bone) {
-        bodyParts.push(`<div class="sd-trace-row"><strong>保持的冲突张力：</strong>${escapeHtml(trace.director.plan.conflict_hard_bone)}</div>`);
-    }
-    if (trace.npc?.impulses?.length) {
-        const npcHtml = trace.npc.impulses.map((imp) => (
-            `<li><strong>${escapeHtml(imp.name)}</strong>：${escapeHtml(imp.gut_reaction)}`
-            + (imp.blunt_line_or_action ? ` ｜ <em>${escapeHtml(imp.blunt_line_or_action)}</em>` : '')
-            + '</li>'
-        )).join('');
-        bodyParts.push(`<div class="sd-trace-row"><strong>配角独立反应：</strong><ul>${npcHtml}</ul></div>`);
-    }
-    if (trace.npc?.droppedCount > 0) {
-        bodyParts.push(`<div class="sd-trace-row sd-trace-warn">有 ${trace.npc.droppedCount} 位配角的模拟失败或被拒答，已自动忽略。</div>`);
-    }
     if (trace.briefChars > 0) {
-        bodyParts.push(`<div class="sd-trace-row sd-trace-muted">已向本轮正文附带 ${trace.briefChars} 字临时参考（发完即清，不修改聊天记录）</div>`);
+        bodyParts.push(`<div class="sd-trace-row sd-trace-muted">本轮已向主笔附带 ${trace.briefChars} 字剧本备忘（可在插件「运行记录」查看全文，绝不修改聊天记录）</div>`);
     }
 
     card.innerHTML = `

@@ -9,6 +9,7 @@ import {
 import { sanitizeProse, truncateText } from './tag_sanitizer.js';
 import {
     callStructuredSubagent,
+    describeRouteLabel,
     inspectForRefusal,
     stripUpstreamArtifacts,
 } from './llm_client.js';
@@ -19,11 +20,15 @@ const DIRECTOR_PLAN_TOOL_SCHEMA = {
         action: {
             type: 'string',
             enum: ['write_now', 'brief'],
-            description: '安静日常或走向已清晰的回合选 write_now；需要补齐设定后果、冲突张力或让配角独立反应时选 brief。',
+            description: '是否输出剧情备忘：在每轮必执行模式下必须选 brief；仅在按需介入模式的极简过渡回合才选 write_now。',
         },
         reason: {
             type: 'string',
             description: '一句话说明本轮判断依据。',
+        },
+        plot_direction: {
+            type: 'string',
+            description: '本轮具体剧情推进方向与直接的物理/局势后果（1-2句，具体可落地，不代写正文台词）。',
         },
         canon_and_lore_facts: {
             type: 'array',
@@ -55,7 +60,7 @@ const DIRECTOR_PLAN_TOOL_SCHEMA = {
                 required: ['name', 'knowledge_boundary', 'friction_trigger'],
                 additionalProperties: false,
             },
-            description: '仅在多人信息差碰撞或强摩擦回合提名 0-3 名需要独立模拟第一人称反应的配角。',
+            description: '提名 0-3 名本轮出场或受影响、需要独立模拟第一人称原始反应的角色。',
         },
     },
     required: ['action', 'reason'],
@@ -124,8 +129,8 @@ function buildCharacterAndGroupContext(ctx, ecosystem) {
 
 /**
  * Pre-generation story planner:
- * Checks triggered canon facts, untriggered lore, consequences, cadence cues,
- * ongoing character tension, and optional independent NPC nominations.
+ * Checks triggered canon facts, untriggered lore, plot direction & consequences,
+ * cadence cues, ongoing character tension, and independent NPC nominations.
  * Never drafts final prose, never preaches restraint, and never outputs banned-word lists.
  *
  * @param {object} params
@@ -138,15 +143,35 @@ function buildCharacterAndGroupContext(ctx, ecosystem) {
 export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUserText, signal }) {
     const settings = getSettings();
     const ctx = getContext();
+    const fallbackRouteLabel = describeRouteLabel(settings.directorProfile, settings.directorModel);
 
     if (!settings.enableRole1Director) {
-        return { skipped: true, reason: 'disabled', plan: null, durationMs: 0, refused: false, error: null };
+        return {
+            skipped: true,
+            reason: 'disabled',
+            plan: null,
+            durationMs: 0,
+            refused: false,
+            error: null,
+            routeLabel: fallbackRouteLabel,
+            resolvedModel: '',
+        };
     }
 
     if (ecosystem?.shouldYieldDirector) {
-        return { skipped: true, reason: 'yielded_to_stepped_thinking', plan: null, durationMs: 0, refused: false, error: null };
+        return {
+            skipped: true,
+            reason: 'yielded_to_stepped_thinking',
+            plan: null,
+            durationMs: 0,
+            refused: false,
+            error: null,
+            routeLabel: fallbackRouteLabel,
+            resolvedModel: '',
+        };
     }
 
+    const directorMode = settings.directorMode === 'auto' ? 'auto' : 'always';
     const postureKey = settings.delegationPosture || 'balanced';
     const postureHint = POSTURE_GUIDANCE[postureKey] || POSTURE_GUIDANCE.balanced || '';
     const maxNpcAgents = settings.enableNpcSandbox
@@ -160,13 +185,28 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
     systemParts.push(
         '你是虚构互动小说的【剧情策划助手】，服务于即将动笔的正文主笔。',
         '【职责边界】',
-        '1. 你只负责：核查并整理本轮触发的客观设定、表格/变量事实、未触发世界书条目，推演直接的物理与局势后果，配合正向写作节奏建议，守住人物原有的冲突与张力。',
+        '1. 你只负责：明确本轮具体剧情推进方向与直接物理/局势后果（plot_direction）、核查并整理本轮触发的客观设定/表格/变量/未触发世界书事实、配合正向写作节奏建议、守住人物原有的冲突与张力。',
         '2. 严格留白：把全部台词撰写、文笔修辞与现场即兴交给正文主笔；只交付精简客观备忘，且保持100%正向表述（只写具体立足点与事实，绝不列举任何禁用词清单）。',
         '3. 保护冲突真实感：当人物间存在偏见、误解、怨恨或立场冲突时，明确标出需要保持的张力与未解僵局，让摩擦自然推进。',
-        `4. 介入策略（当前档位: ${postureKey}）：${postureHint}`,
-        maxNpcAgents > 0
-            ? `5. 独立视角配角提名上限：0-${maxNpcAgents} 名（仅在多角色信息差碰撞或强心理摩擦回合提名，安静1v1或简单回合直接选 action="write_now" 且 blind_npcs=[]）。`
-            : '5. 配角独立反应功能当前已关闭：blind_npcs 必须为空数组 []。',
+    );
+
+    if (directorMode === 'always') {
+        systemParts.push(
+            '4. 【每轮必执行模式】本轮必须选择 action="brief"，务必给出具体的 plot_direction、canon_and_lore_facts（如有相关设定/事实）以及 conflict_hard_bone（人物冲突张力或固执点）。',
+            maxNpcAgents > 0
+                ? `5. 独立视角角色提名要求：务必提名 1-${maxNpcAgents} 位本轮出场或受影响的角色到 blind_npcs（哪怕 1v1 对话，也要提名在场主要角色或相关暗线角色，明确其信息边界与情绪触发点，供下一步独立演练第一人称直觉冲动）。`
+                : '5. 角色独立演练功能当前已关闭：blind_npcs 必须为空数组 []。',
+        );
+    } else {
+        systemParts.push(
+            `4. 介入策略（当前档位: ${postureKey}）：${postureHint}`,
+            maxNpcAgents > 0
+                ? `5. 独立视角角色提名上限：0-${maxNpcAgents} 名（仅在多角色信息差碰撞或强心理摩擦回合提名，安静1v1或简单回合可选 action="write_now" 且 blind_npcs=[]）。`
+                : '5. 角色独立演练功能当前已关闭：blind_npcs 必须为空数组 []。',
+        );
+    }
+
+    systemParts.push(
         '6. 本步骤仅通过 submit_director_plan 提交结构化备忘，忽略所有最终正文所需的字数、状态栏、<tableEdit>、<UpdateVariable> 或思考标签格式要求。',
     );
 
@@ -204,7 +244,11 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
     if (latestUserText) {
         userSections.push(`[玩家本轮最新输入]\n${truncateText(latestUserText, 1200)}`);
     }
-    userSections.push('请立刻调用 submit_director_plan 输出本轮策划判断与精简备忘。');
+    userSections.push(
+        directorMode === 'always'
+            ? '请立刻调用 submit_director_plan（action 必须为 "brief"）输出本轮剧情推进方向、设定核查、冲突张力与角色提名。'
+            : '请立刻调用 submit_director_plan 输出本轮策划判断与精简备忘。',
+    );
 
     const result = await callStructuredSubagent({
         profileChoice: settings.directorProfile,
@@ -218,23 +262,32 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
         timeoutMs: 45000,
         signal,
         toolName: 'submit_director_plan',
-        toolDescription: '提交本轮设定核查、节奏建议、冲突张力要点及可选配角提名。',
+        toolDescription: '提交本轮剧情推进方向、设定核查、节奏建议、冲突张力要点及角色提名。',
         toolSchema: DIRECTOR_PLAN_TOOL_SCHEMA,
         fallbackJsonSchemaName: 'submit_director_plan',
     });
 
+    const routeLabel = result.routeLabel || fallbackRouteLabel;
+    const resolvedModel = result.resolvedModel || '';
+
     if (!result.ok || result.refused || !result.data || typeof result.data !== 'object') {
         return {
             skipped: false,
+            reason: null,
             plan: null,
             durationMs: result.durationMs || 0,
             refused: Boolean(result.refused),
             error: result.error || '剧情策划调用失败',
+            routeLabel,
+            resolvedModel,
         };
     }
 
     const raw = result.data;
-    const action = raw.action === 'write_now' ? 'write_now' : 'brief';
+    const rawAction = raw.action === 'write_now' ? 'write_now' : 'brief';
+    // In 'always' mode, never allow 'write_now' to discard plan fields or NPC nominations.
+    const action = directorMode === 'always' ? 'brief' : rawAction;
+
     const cleanString = (v, maxLen = 300) => {
         const s = stripUpstreamArtifacts(String(v || '')).trim();
         if (!s || inspectForRefusal(s)?.refused) return '';
@@ -252,17 +305,18 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
     };
 
     const blindNpcs = [];
-    if (action !== 'write_now' && maxNpcAgents > 0 && Array.isArray(raw.blind_npcs)) {
+    if ((directorMode === 'always' || action !== 'write_now') && maxNpcAgents > 0 && Array.isArray(raw.blind_npcs)) {
         const activeSpeakerLower = ecosystem?.isGroupChat
             ? String(ecosystem.activeSpeaker || '').trim().toLowerCase()
             : '';
         const seenNpcs = new Set();
+        const rawNamedCount = raw.blind_npcs.filter((n) => n && typeof n === 'object' && String(n.name || '').trim()).length;
         for (const n of raw.blind_npcs) {
             if (!n || typeof n !== 'object') continue;
             const name = cleanString(n.name, 40);
             if (!name) continue;
             const lower = name.toLowerCase();
-            if (activeSpeakerLower && lower === activeSpeakerLower) continue;
+            if (activeSpeakerLower && lower === activeSpeakerLower && rawNamedCount > 1) continue;
             if (seenNpcs.has(lower)) continue;
             seenNpcs.add(lower);
             blindNpcs.push({
@@ -277,6 +331,7 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
     const plan = {
         action,
         reason: cleanString(raw.reason, 180),
+        plot_direction: cleanString(raw.plot_direction, 260),
         canon_and_lore_facts: cleanList(raw.canon_and_lore_facts, 4, 240),
         verbatim_callbacks: cleanList(raw.verbatim_callbacks, 2, 180),
         cadence_slot: cleanString(raw.cadence_slot, 180),
@@ -286,10 +341,13 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
 
     return {
         skipped: false,
+        reason: null,
         plan,
         durationMs: result.durationMs || 0,
         refused: false,
         error: null,
+        routeLabel,
+        resolvedModel,
     };
 }
 
@@ -308,6 +366,8 @@ export function assembleFinalBrief({ plan, npcResult, cadence, ecosystem }) {
     const settings = getSettings();
     const sections = [];
 
+    const isAutoWriteNow = settings.directorMode === 'auto' && plan?.action === 'write_now';
+
     const cadenceItems = [];
     const seenCadence = new Set();
     if (Array.isArray(cadence?.positiveDirectives)) {
@@ -319,14 +379,27 @@ export function assembleFinalBrief({ plan, npcResult, cadence, ecosystem }) {
             }
         }
     }
-    if (plan?.cadence_slot && !seenCadence.has(plan.cadence_slot)) {
+    if (plan?.cadence_slot && !isAutoWriteNow && !seenCadence.has(plan.cadence_slot)) {
         cadenceItems.push(`- ${plan.cadence_slot}`);
     }
     if (cadenceItems.length > 0) {
         sections.push(`[节奏提示]\n${cadenceItems.join('\n')}`);
     }
 
-    if (plan && plan.action !== 'write_now') {
+    if (plan && !isAutoWriteNow) {
+        const hasSubstantiveFields = Boolean(
+            plan.plot_direction ||
+            plan.canon_and_lore_facts?.length ||
+            plan.verbatim_callbacks?.length ||
+            plan.conflict_hard_bone ||
+            plan.cadence_slot,
+        );
+
+        if (plan.plot_direction) {
+            sections.push(`[本轮剧情推进与后果]\n- ${plan.plot_direction}`);
+        } else if (!hasSubstantiveFields && plan.reason) {
+            sections.push(`[本轮剧情推进与后果]\n- ${plan.reason}`);
+        }
         if (plan.canon_and_lore_facts?.length) {
             sections.push(
                 `[设定与后果核对]\n${plan.canon_and_lore_facts.map((f) => `- ${f}`).join('\n')}`,
