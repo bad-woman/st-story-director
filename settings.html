@@ -1,0 +1,220 @@
+<div id="sd_settings_root" class="sd-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>Story Director · 反八股多角色导演</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="sd-topbar">
+                <label class="checkbox_label" for="sd_enabled">
+                    <input id="sd_enabled" type="checkbox" />
+                    <span>全局启用 Story Director</span>
+                </label>
+                <span id="sd_effective_badge" class="sd-badge sd-badge-ok">当前聊天：已启用</span>
+            </div>
+
+            <div class="sd-row">
+                <label for="sd_chat_override">当前聊天独立开关</label>
+                <select id="sd_chat_override" class="text_pole">
+                    <option value="default">跟随全局设置</option>
+                    <option value="on">仅本聊天强制开启</option>
+                    <option value="off">仅本聊天强制关闭</option>
+                </select>
+            </div>
+
+            <div class="sd-section">
+                <div class="sd-section-head">
+                    <strong>生态插件协同与避让检测</strong>
+                    <button id="sd_btn_refresh_eco" type="button" class="menu_button sd-mini-btn">刷新检测</button>
+                </div>
+                <div id="sd_eco_badges" class="sd-badges"></div>
+                <div class="sd-checkbox-grid">
+                    <label class="checkbox_label" for="sd_yield_stepped">
+                        <input id="sd_yield_stepped" type="checkbox" />
+                        <span>检测到 Stepped Thinking 开启时自动避让 Role 1</span>
+                    </label>
+                    <label class="checkbox_label" for="sd_yield_amily2">
+                        <input id="sd_yield_amily2" type="checkbox" />
+                        <span>检测到 Amily2 时自动避让上下文脱毒</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="sd-section">
+                <div class="sd-section-head">
+                    <strong>机制 1 · 幕后重脑与三角色模型绑定</strong>
+                </div>
+                <label class="checkbox_label" for="sd_enable_role1">
+                    <input id="sd_enable_role1" type="checkbox" />
+                    <span>启用 Role 1 幕后重脑（查设定/未触发世界书/后果/硬骨头锁，不写正文）</span>
+                </label>
+                <div class="sd-row">
+                    <label for="sd_director_profile">Role 1 幕后重脑连接配置</label>
+                    <select id="sd_director_profile" class="text_pole"></select>
+                </div>
+                <div class="sd-grid-2">
+                    <div class="sd-field">
+                        <label for="sd_director_effort">Role 1 思考档位</label>
+                        <select id="sd_director_effort" class="text_pole">
+                            <option value="low">low（推荐·快且稳）</option>
+                            <option value="medium">medium（深度推演）</option>
+                        </select>
+                    </div>
+                    <div class="sd-field">
+                        <label for="sd_posture">派单倾向</label>
+                        <select id="sd_posture" class="text_pole">
+                            <option value="conservative">保守（日常直写）</option>
+                            <option value="balanced">均衡（推荐）</option>
+                            <option value="active">积极（多碰撞）</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="sd-checkbox-grid">
+                    <label class="checkbox_label" for="sd_scan_wi">
+                        <input id="sd_scan_wi" type="checkbox" />
+                        <span>扫描全量世界书（含未触发条目）</span>
+                    </label>
+                    <label class="checkbox_label" for="sd_review_before_write">
+                        <input id="sd_review_before_write" type="checkbox" />
+                        <span>导演审核暂停（开写前弹窗审核/删改简报）</span>
+                    </label>
+                </div>
+                <div class="sd-row">
+                    <label for="sd_max_brief_chars">注入简报上限（字符）</label>
+                    <input id="sd_max_brief_chars" type="number" min="400" max="8000" step="100" class="text_pole" />
+                </div>
+            </div>
+
+            <div class="sd-section">
+                <div class="sd-section-head">
+                    <strong>Role 2 · 前台松弛主笔一发式微调（可选·同源无脏状态）</strong>
+                </div>
+                <label class="checkbox_label" for="sd_enable_role2">
+                    <input id="sd_enable_role2" type="checkbox" />
+                    <span>启用单轮前台模型/思考覆写（仅改当次请求，不污染全局连接）</span>
+                </label>
+                <div class="sd-row">
+                    <label for="sd_role2_model">前台模型 ID（可填逗号分隔轮换池，留空不改）</label>
+                    <input id="sd_role2_model" type="text" class="text_pole" placeholder="例: gemini-4-argon 或 gemini-4-argon,gemini-4-carbon" />
+                </div>
+                <div class="sd-grid-2">
+                    <div class="sd-field">
+                        <label for="sd_role2_rotate">每 N 轮自动轮换（0=固定首个）</label>
+                        <input id="sd_role2_rotate" type="number" min="0" max="100" step="1" class="text_pole" />
+                    </div>
+                    <div class="sd-field">
+                        <label for="sd_role2_effort">前台思考档位覆写</label>
+                        <select id="sd_role2_effort" class="text_pole">
+                            <option value="">不覆盖（沿用原设置）</option>
+                            <option value="minimal">minimal</option>
+                            <option value="low">low（推荐松弛档）</option>
+                            <option value="medium">medium</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sd-section">
+                <div class="sd-section-head">
+                    <strong>机制 2 · 无损在途上下文脱毒 &amp; Role 3 异步记账员</strong>
+                </div>
+                <label class="checkbox_label" for="sd_enable_detox">
+                    <input id="sd_enable_detox" type="checkbox" />
+                    <span>启用无损上下文脱毒（旧AI楼层出站换干事实记录，绝不修改原聊天记录）</span>
+                </label>
+                <div class="sd-grid-2">
+                    <div class="sd-field">
+                        <label for="sd_detox_keep">近场保留原文楼数 (K)</label>
+                        <input id="sd_detox_keep" type="number" min="1" max="30" step="1" class="text_pole" />
+                    </div>
+                    <div class="sd-field">
+                        <label for="sd_detox_step">脱毒边界步进（保缓存）</label>
+                        <input id="sd_detox_step" type="number" min="1" max="20" step="1" class="text_pole" />
+                    </div>
+                </div>
+                <div class="sd-checkbox-grid">
+                    <label class="checkbox_label" for="sd_protect_wi_depth">
+                        <input id="sd_protect_wi_depth" type="checkbox" />
+                        <span>自动保护世界书扫描深度内原文</span>
+                    </label>
+                    <label class="checkbox_label" for="sd_reuse_qvink">
+                        <input id="sd_reuse_qvink" type="checkbox" />
+                        <span>复用 qvink_memory 已有摘要（零重复调用）</span>
+                    </label>
+                    <label class="checkbox_label" for="sd_enable_bookkeeper">
+                        <input id="sd_enable_bookkeeper" type="checkbox" />
+                        <span>启用 Role 3 散场异步错峰建档（前台发起时自动让路）</span>
+                    </label>
+                </div>
+                <div class="sd-row">
+                    <label for="sd_bookkeeper_profile">Role 3 异步记账连接配置（推荐快模型如 3.5/3.8-flash）</label>
+                    <select id="sd_bookkeeper_profile" class="text_pole"></select>
+                </div>
+                <div class="sd-row">
+                    <label for="sd_bookkeeper_batch">单批合并总结楼数</label>
+                    <input id="sd_bookkeeper_batch" type="number" min="1" max="10" step="1" class="text_pole" />
+                </div>
+                <div class="sd-detox-actions">
+                    <button id="sd_btn_backfill" type="button" class="menu_button">一键补全旧楼脱毒</button>
+                    <button id="sd_btn_cancel_backfill" type="button" class="menu_button" style="display:none;">取消补全</button>
+                    <button id="sd_btn_clear_detox" type="button" class="menu_button">清理本聊脱毒缓存</button>
+                </div>
+                <div id="sd_detox_cache_count" class="sd-hint">当前聊天已缓存 0 条脱毒事实摘要</div>
+                <div id="sd_backfill_progress" class="sd-hint"></div>
+            </div>
+
+            <div class="sd-section">
+                <div class="sd-section-head">
+                    <strong>机制 3 · 纯 JS 零白熊结构节奏遥测</strong>
+                </div>
+                <label class="checkbox_label" for="sd_enable_cadence">
+                    <input id="sd_enable_cadence" type="checkbox" />
+                    <span>启用 0ms 正向节奏纠偏（专治连续升华尾、问句抛球、句模/破折号/密墙堆砌，零禁词表）</span>
+                </label>
+                <div class="sd-row">
+                    <label for="sd_cadence_window">遥测观察窗口（近 N 轮 AI 回复）</label>
+                    <input id="sd_cadence_window" type="number" min="2" max="10" step="1" class="text_pole" />
+                </div>
+            </div>
+
+            <div class="sd-section">
+                <div class="sd-section-head">
+                    <strong>机制 4 · 盲演野气 NPC 沙盒 &amp; 并发控制</strong>
+                </div>
+                <label class="checkbox_label" for="sd_enable_npc">
+                    <input id="sd_enable_npc" type="checkbox" />
+                    <span>启用多 NPC 视角隔离盲演（低/无思考直出原始冲动，破同脑通心术与自我劝服）</span>
+                </label>
+                <div class="sd-row">
+                    <label for="sd_npc_profile">Role 4 盲演演员连接配置（推荐低/无思考松弛模型）</label>
+                    <select id="sd_npc_profile" class="text_pole"></select>
+                </div>
+                <div class="sd-grid-3">
+                    <div class="sd-field">
+                        <label for="sd_max_npc">单轮最多 NPC</label>
+                        <input id="sd_max_npc" type="number" min="1" max="3" step="1" class="text_pole" />
+                    </div>
+                    <div class="sd-field">
+                        <label for="sd_npc_effort">盲演思考档</label>
+                        <select id="sd_npc_effort" class="text_pole">
+                            <option value="minimal">minimal</option>
+                            <option value="low">low</option>
+                        </select>
+                    </div>
+                    <div class="sd-field">
+                        <label for="sd_max_concurrency">最大并发数</label>
+                        <input id="sd_max_concurrency" type="number" min="1" max="4" step="1" class="text_pole" />
+                    </div>
+                </div>
+                <div class="sd-hint">单 Key 或 Cookie 通道建议将最大并发数设为 1；多 Key Express 可设 2-3。</div>
+            </div>
+
+            <div class="sd-section">
+                <div class="sd-section-head">
+                    <strong>可选 · 成人/暗黑虚构创作授权锚点（供 Role 1 与盲演演员继承）</strong>
+                </div>
+                <textarea id="sd_custom_framing" class="text_pole" rows="2" placeholder="可选：补充虚构故事创作边界声明，帮助幕后推演与盲演角色不误拒（留空亦可）"></textarea>
+            </div>
+        </div>
+    </div>
+</div>
