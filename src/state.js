@@ -2,7 +2,25 @@ import { DEFAULT_SETTINGS, EXT_KEY } from './constants.js';
 
 const MAIN_OVERRIDE_TTL_MS = 5 * 60 * 1000;
 
-let _fallbackSettings = { ...DEFAULT_SETTINGS };
+function _deepCloneValue(value) {
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    if (Array.isArray(value)) {
+        return value.map(_deepCloneValue);
+    }
+    const copy = {};
+    for (const [k, v] of Object.entries(value)) {
+        copy[k] = _deepCloneValue(v);
+    }
+    return copy;
+}
+
+function _createDefaultSettings() {
+    return _deepCloneValue(DEFAULT_SETTINGS);
+}
+
+let _fallbackSettings = _createDefaultSettings();
 let _fallbackChatStore = _createEmptyChatStore();
 let _armedMainOverride = null;
 let _pendingTrace = null;
@@ -31,25 +49,32 @@ export function getContext() {
 }
 
 /**
- * Initializes/merges DEFAULT_SETTINGS onto ctx.extensionSettings[EXT_KEY] and returns it.
+ * Initializes/merges DEFAULT_SETTINGS onto ctx.extensionSettings[EXT_KEY] with deep cloning
+ * of arrays/objects (such as customApis) so references are never shared.
  * @returns {Record<string, any>}
  */
 export function getSettings() {
     const ctx = getContext();
     if (!ctx) {
+        if (!Array.isArray(_fallbackSettings.customApis)) {
+            _fallbackSettings.customApis = [];
+        }
         return _fallbackSettings;
     }
     if (!ctx.extensionSettings || typeof ctx.extensionSettings !== 'object') {
         ctx.extensionSettings = {};
     }
     if (!ctx.extensionSettings[EXT_KEY] || typeof ctx.extensionSettings[EXT_KEY] !== 'object') {
-        ctx.extensionSettings[EXT_KEY] = { ...DEFAULT_SETTINGS };
+        ctx.extensionSettings[EXT_KEY] = _createDefaultSettings();
     } else {
         const target = ctx.extensionSettings[EXT_KEY];
         for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
             if (target[k] === undefined) {
-                target[k] = v;
+                target[k] = _deepCloneValue(v);
             }
+        }
+        if (!Array.isArray(target.customApis)) {
+            target.customApis = [];
         }
     }
     return ctx.extensionSettings[EXT_KEY];
@@ -64,6 +89,127 @@ export function saveSettings() {
     } catch {
         // Ignore save errors in non-ST mock environments.
     }
+}
+
+/**
+ * Returns the saved custom OpenAI-compatible API entries (always guaranteed to be an array).
+ * @returns {Array<{ id: string, name: string, baseUrl: string, apiKey: string, models: string[], defaultModel: string }>}
+ */
+export function getCustomApis() {
+    const settings = getSettings();
+    if (!Array.isArray(settings.customApis)) {
+        settings.customApis = [];
+    }
+    return settings.customApis;
+}
+
+/**
+ * Looks up a saved custom API entry by ID, returning null if not found.
+ * @param {string} id
+ * @returns {{ id: string, name: string, baseUrl: string, apiKey: string, models: string[], defaultModel: string } | null}
+ */
+export function getCustomApiById(id) {
+    const targetId = String(id ?? '').trim();
+    if (!targetId) {
+        return null;
+    }
+    const list = getCustomApis();
+    return list.find((item) => item && item.id === targetId) || null;
+}
+
+/**
+ * Creates or updates a custom API entry, normalizing fields and deduplicating models,
+ * then persists settings and returns the saved entry.
+ * @param {{ id?: string, name?: string, baseUrl?: string, apiKey?: string, models?: string[], defaultModel?: string }} entry
+ * @returns {{ id: string, name: string, baseUrl: string, apiKey: string, models: string[], defaultModel: string }}
+ */
+export function upsertCustomApi(entry) {
+    const raw = entry && typeof entry === 'object' ? entry : {};
+    const list = getCustomApis();
+    const rawId = String(raw.id ?? '').trim();
+    const existingIdx = rawId ? list.findIndex((item) => item && item.id === rawId) : -1;
+    const existing = existingIdx >= 0 ? list[existingIdx] : null;
+
+    const id = rawId || `api_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const rawModels = Array.isArray(raw.models)
+        ? raw.models
+        : (existing && Array.isArray(existing.models) ? existing.models : []);
+    const seen = new Set();
+    const models = [];
+    for (const m of rawModels) {
+        const clean = String(m ?? '').trim();
+        if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            models.push(clean);
+        }
+    }
+
+    const name = raw.name !== undefined
+        ? (String(raw.name ?? '').trim() || existing?.name || '自定义接口')
+        : (existing?.name || '自定义接口');
+    const baseUrl = raw.baseUrl !== undefined
+        ? String(raw.baseUrl ?? '').trim()
+        : (existing?.baseUrl || '');
+    const apiKey = raw.apiKey !== undefined
+        ? String(raw.apiKey ?? '').trim()
+        : (existing?.apiKey || '');
+    const defaultModel = raw.defaultModel !== undefined
+        ? String(raw.defaultModel ?? '').trim()
+        : (existing?.defaultModel || '');
+
+    const saved = {
+        id,
+        name,
+        baseUrl,
+        apiKey,
+        models,
+        defaultModel,
+    };
+
+    if (existingIdx >= 0) {
+        list[existingIdx] = saved;
+    } else {
+        list.push(saved);
+    }
+
+    saveSettings();
+    return saved;
+}
+
+/**
+ * Deletes a custom API entry by ID and resets any assistant profiles bound to `custom:<id>`
+ * back to `'inherit'`, then persists settings.
+ * @param {string} id
+ * @returns {boolean}
+ */
+export function deleteCustomApi(id) {
+    const targetId = String(id ?? '').trim();
+    if (!targetId) {
+        return false;
+    }
+    const settings = getSettings();
+    const list = getCustomApis();
+    const idx = list.findIndex((item) => item && item.id === targetId);
+    if (idx === -1) {
+        return false;
+    }
+
+    list.splice(idx, 1);
+
+    const refValue = `custom:${targetId}`;
+    if (settings.directorProfile === refValue) {
+        settings.directorProfile = 'inherit';
+    }
+    if (settings.npcSandboxProfile === refValue) {
+        settings.npcSandboxProfile = 'inherit';
+    }
+    if (settings.bookkeeperProfile === refValue) {
+        settings.bookkeeperProfile = 'inherit';
+    }
+
+    saveSettings();
+    return true;
 }
 
 /**
@@ -137,7 +283,7 @@ export function isEffectiveEnabled() {
 }
 
 /**
- * Reads a cached detox factual summary by sanitized prose hash.
+ * Reads a cached factual summary by sanitized prose hash.
  * @param {string} hash
  * @returns {string | null}
  */
@@ -159,7 +305,7 @@ export function getDetoxSummary(hash) {
 }
 
 /**
- * Stores a detox factual summary with LRU eviction by timestamp.
+ * Stores a factual summary with LRU eviction by timestamp.
  * @param {string} hash
  * @param {string} summary
  * @param {number} maxEntries
@@ -189,7 +335,7 @@ export function setDetoxSummary(hash, summary, maxEntries = 500) {
 }
 
 /**
- * Clears all cached detox summaries in the active chat.
+ * Clears all cached factual summaries in the active chat.
  */
 export async function clearDetoxSummaries() {
     const store = getChatStore();
@@ -198,7 +344,7 @@ export async function clearDetoxSummaries() {
 }
 
 /**
- * Records a cadence telemetry beat snapshot in chat metadata.
+ * Records a cadence analysis beat snapshot in chat metadata.
  * @param {Record<string, any>} entry
  * @param {number} maxHistory
  */
@@ -246,7 +392,7 @@ export function getTurnCounter() {
 }
 
 /**
- * Arms a one-shot Role 2 onstage parameter override consumed on CHAT_COMPLETION_SETTINGS_READY.
+ * Arms a single-turn onstage parameter override consumed on CHAT_COMPLETION_SETTINGS_READY.
  * @param {Record<string, any> | null} cfg
  */
 export function armMainOverride(cfg) {
@@ -258,7 +404,7 @@ export function armMainOverride(cfg) {
 }
 
 /**
- * Atomically consumes and clears the one-shot Role 2 onstage override.
+ * Atomically consumes and clears the single-turn onstage override.
  * @returns {Record<string, any> | null}
  */
 export function consumeMainOverride() {
@@ -274,7 +420,7 @@ export function consumeMainOverride() {
 }
 
 /**
- * Clears any armed one-shot Role 2 override.
+ * Clears any armed single-turn onstage override.
  */
 export function clearMainOverride() {
     _armedMainOverride = null;

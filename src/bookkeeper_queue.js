@@ -125,7 +125,7 @@ function _collectUncachedFromActiveChat() {
 }
 
 /**
- * Enqueues uncached older AI floors for background factual detox, deduped by hash.
+ * Enqueues uncached older AI floors for background factual summarization, deduped by hash.
  * @param {Array<{ hash: string, text: string, speaker?: string, floorLabel?: string }>} items
  * @returns {number}
  */
@@ -157,7 +157,7 @@ export function getQueueSize() {
 }
 
 /**
- * Immediately cancels any pending settle timer and aborts an active Role 3 LLM call
+ * Immediately cancels any pending settle timer and aborts an active background summarization call
  * so foreground Send/Swipe ALWAYS preempts background bookkeeping.
  * Clears queued items when clearQueue is true or reason === 'chat_changed'.
  * @param {string} [reason]
@@ -185,7 +185,7 @@ export function cancelBookkeeperRun(reason = 'preempted', clearQueue = false) {
 }
 
 /**
- * Schedules a staggered post-turn Role 3 detox batch run, yielding 10s when
+ * Schedules a staggered post-turn background summary batch run, yielding 10s when
  * st-memory-enhancement step_by_step, qvink autoSummarize, or MVU is active (4s otherwise).
  * @param {string} [reason]
  * @returns {boolean}
@@ -229,9 +229,9 @@ export function schedulePostTurnBookkeeping(reason = 'post_turn') {
 function _buildDetoxMessages(batch) {
     const systemPrompt = [
         '你是客观冷静的档案书记员（仅提取事实，绝不续写剧情）。',
-        '请将下方每条历史剧情压缩为 1-3 句极简、干燥、无修辞的客观事件记录：',
+        '请将下方每条历史剧情压缩为 1-3 句极简、平实、无修辞的客观事件记录：',
         '1. 只保留具体发生的动作、明确说出的承诺/情报、位置变化、人物伤势/物品增减与因果结果；',
-        '2. 严禁保留抒情比喻、环境氛围渲染、心理散文或文学修辞；',
+        '2. 略去抒情比喻、环境氛围渲染、心理散文和文学修辞；',
         '3. 【硬性保留】必须原字不改地保留全部专有名词（人名、地名、组织名、道具名、技能名、关键暗号），以便世界书关键词检索；',
         '4. 必须调用 submit_detox_batch 提交结果，每条记录的 hash 必须与输入完全一致。',
     ].join('\n');
@@ -263,7 +263,7 @@ export async function drainBookkeeperQueue(onProgress) {
 
     const ctx = getContext();
     if (!ctx) {
-        return { processed: 0, remaining: _queue.size, error: 'missing_context' };
+        return { processed: 0, remaining: _queue.size, error: '未检测到酒馆运行环境' };
     }
 
     const settings = getSettings();
@@ -290,13 +290,14 @@ export async function drainBookkeeperQueue(onProgress) {
     try {
         const res = await callStructuredSubagent({
             profileChoice: settings.bookkeeperProfile || 'inherit',
+            modelOverride: settings.bookkeeperModel || '',
             messages: _buildDetoxMessages(batch),
             maxTokens: 2048,
-            reasoningEffort: 'minimal',
+            reasoningEffort: settings.bookkeeperThinkingEffort || '',
             timeoutMs: 40000,
             signal: controller.signal,
             toolName: 'submit_detox_batch',
-            toolDescription: 'Submit factual, metaphor-free event logs for each floor hash.',
+            toolDescription: '提交每条旧楼层的简洁客观事件记录。',
             toolSchema: DETOX_BATCH_SCHEMA,
             fallbackJsonSchemaName: 'detox_batch',
         });
@@ -324,10 +325,10 @@ export async function drainBookkeeperQueue(onProgress) {
                     processed: 0,
                     remaining: _queue.size,
                     rateLimited: true,
-                    error: res.error,
+                    error: res.error || '请求频率受限，已暂停整理',
                 };
             }
-            return { processed: 0, remaining: _queue.size, error: res.error || 'bookkeeper_failed' };
+            return { processed: 0, remaining: _queue.size, error: res.error || '整理旧楼层失败' };
         }
 
         // Strict chatId verification before mutating chatMetadata!
@@ -373,8 +374,9 @@ export async function drainBookkeeperQueue(onProgress) {
 /**
  * Manually scans the active chat for all uncached older AI floors and drains them
  * sequentially at concurrency=1 with progress callbacks.
- * @param {(progress: { done: number, total: number, remaining: number, status: string }) => void} [onProgress]
- * @returns {Promise<{ done: number, total: number, aborted: boolean, rateLimited: boolean }>}
+ * Stops on the first failed batch and surfaces `error` so the UI can show the exact reason.
+ * @param {(progress: { done: number, total: number, remaining: number, status: string, message?: string, error?: string | null }) => void} [onProgress]
+ * @returns {Promise<{ done: number, total: number, aborted: boolean, rateLimited: boolean, error: string | null }>}
  */
 export async function runManualBackfill(onProgress) {
     cancelBookkeeperRun('manual_backfill_restart');
@@ -384,29 +386,38 @@ export async function runManualBackfill(onProgress) {
     const candidates = _collectUncachedFromActiveChat();
     const total = enqueueUncachedFloors(candidates);
     if (total === 0) {
-        onProgress?.({ done: 0, total: 0, remaining: 0, status: 'empty' });
-        return { done: 0, total: 0, aborted: false, rateLimited: false };
+        onProgress?.({ done: 0, total: 0, remaining: 0, status: 'empty', message: '暂无需要整理的旧楼层' });
+        return { done: 0, total: 0, aborted: false, rateLimited: false, error: null };
     }
 
     let done = 0;
-    onProgress?.({ done: 0, total, remaining: total, status: 'running' });
+    let lastError = null;
+    onProgress?.({ done: 0, total, remaining: total, status: 'running', message: '正在整理旧楼层...' });
 
     while (_queue.size > 0) {
         if (_cancelGeneration !== myGen) {
-            onProgress?.({ done, total, remaining: _queue.size, status: 'aborted' });
-            return { done, total, aborted: true, rateLimited: false };
+            onProgress?.({ done, total, remaining: _queue.size, status: 'aborted', message: '已取消整理' });
+            return { done, total, aborted: true, rateLimited: false, error: null };
         }
         const result = await drainBookkeeperQueue();
         done += result.processed || 0;
+
         if (result.aborted || _cancelGeneration !== myGen) {
-            onProgress?.({ done, total, remaining: _queue.size, status: 'aborted' });
-            return { done, total, aborted: true, rateLimited: false };
+            onProgress?.({ done, total, remaining: _queue.size, status: 'aborted', message: '已取消整理' });
+            return { done, total, aborted: true, rateLimited: false, error: null };
         }
         if (result.rateLimited) {
-            onProgress?.({ done, total, remaining: _queue.size, status: 'rate_limited' });
-            return { done, total, aborted: false, rateLimited: true };
+            lastError = result.error || '请求过于频繁，已暂停整理';
+            onProgress?.({ done, total, remaining: _queue.size, status: 'rate_limited', message: lastError, error: lastError });
+            return { done, total, aborted: false, rateLimited: true, error: lastError };
         }
-        onProgress?.({ done, total, remaining: _queue.size, status: 'running' });
+        if (result.error) {
+            lastError = String(result.error);
+            onProgress?.({ done, total, remaining: _queue.size, status: 'error', message: lastError, error: lastError });
+            return { done, total, aborted: false, rateLimited: false, error: lastError };
+        }
+
+        onProgress?.({ done, total, remaining: _queue.size, status: 'running', message: '正在整理旧楼层...' });
 
         if (_queue.size > 0) {
             const pauseCtrl = new AbortController();
@@ -414,8 +425,8 @@ export async function runManualBackfill(onProgress) {
             try {
                 await delay(600, pauseCtrl.signal);
             } catch {
-                onProgress?.({ done, total, remaining: _queue.size, status: 'aborted' });
-                return { done, total, aborted: true, rateLimited: false };
+                onProgress?.({ done, total, remaining: _queue.size, status: 'aborted', message: '已取消整理' });
+                return { done, total, aborted: true, rateLimited: false, error: null };
             } finally {
                 if (_activeController === pauseCtrl) {
                     _activeController = null;
@@ -424,6 +435,6 @@ export async function runManualBackfill(onProgress) {
         }
     }
 
-    onProgress?.({ done, total, remaining: 0, status: 'done' });
-    return { done, total, aborted: false, rateLimited: false };
+    onProgress?.({ done, total, remaining: 0, status: 'done', message: '整理完成' });
+    return { done, total, aborted: false, rateLimited: false, error: lastError };
 }

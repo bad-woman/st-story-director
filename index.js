@@ -8,7 +8,6 @@ import { sanitizeProse } from './src/tag_sanitizer.js';
 import {
     getContext,
     getSettings,
-    saveSettings,
     getChatStore,
     saveChatStore,
     isEffectiveEnabled,
@@ -51,7 +50,7 @@ let isRunning = false;
 let eventsRegistered = false;
 
 /**
- * Clears the ephemeral per-turn Story Director prompt injection (`IN_CHAT=1, depth=1, scan=false, role=USER=1`).
+ * Clears the temporary per-turn Story Director prompt injection.
  */
 export function clearEphemeralBrief() {
     const ctx = getContext();
@@ -111,7 +110,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
             };
             applyContextDetox(coreChat, ecoWithYield, true);
         } catch (err) {
-            console.warn(`[${EXT_DISPLAY_NAME}] continue detox skipped:`, err);
+            console.warn(`[${EXT_DISPLAY_NAME}] continue summary swap skipped:`, err);
         }
         return;
     }
@@ -128,7 +127,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
 
     try {
         const latestUserText = extractLatestUserText(coreChat);
-        showLiveStatusBanner('Story Director · 读取生态状态与节奏遥测...', () => {
+        showLiveStatusBanner(`${EXT_DISPLAY_NAME} · 正在检查前情与节奏...`, () => {
             abortActiveRun('user_banner_skip');
         });
 
@@ -153,7 +152,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
 
         let director = { skipped: true, reason: 'disabled', plan: null, durationMs: 0, refused: false, error: null };
         if (settings.enableRole1Director && !ecosystem.shouldYieldDirector && !signal.aborted) {
-            updateLiveStatusBanner('Story Director · 幕后重脑核查设定与节奏...');
+            updateLiveStatusBanner(`${EXT_DISPLAY_NAME} · 正在核对世界书和设定...`);
             director = await runDirectorBrain({
                 coreChat,
                 ecosystem,
@@ -169,7 +168,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
         const nominatedNpcs = director?.plan?.blind_npcs;
         if (!signal.aborted && Array.isArray(nominatedNpcs) && nominatedNpcs.length > 0 && settings.enableNpcSandbox) {
             const npcNames = nominatedNpcs.map((n) => n.name).filter(Boolean).join('、');
-            updateLiveStatusBanner(`Story Director · 盲演 NPC 沙盒碰撞中 (${npcNames})...`);
+            updateLiveStatusBanner(`${EXT_DISPLAY_NAME} · 正在模拟配角反应（${npcNames}）...`);
             npcResult = await runBlindNpcSandbox({
                 nominatedNpcs,
                 coreChat,
@@ -243,7 +242,7 @@ export async function storyDirectorIntercept(coreChat, contextSize, abort, type)
 globalThis.storyDirectorIntercept = storyDirectorIntercept;
 
 /**
- * Wipes ephemeral brief immediately once SillyTavern finishes assembling the real prompt.
+ * Wipes temporary suggestion immediately once SillyTavern finishes assembling the real prompt.
  * @param {object} eventData
  */
 export function handlePromptReady(eventData) {
@@ -253,7 +252,7 @@ export function handlePromptReady(eventData) {
 }
 
 /**
- * Applies the one-shot Role 2 onstage model / reasoning_effort override on the single outgoing request.
+ * Applies the one-turn onstage model / reasoning_effort tweak on the single outgoing request.
  * Never mutates global `oai_settings` or ST UI dropdowns.
  * @param {object} generateData
  */
@@ -273,7 +272,7 @@ export function handleSettingsReady(generateData) {
 }
 
 /**
- * Preempts background Role 3 bookkeeping whenever any foreground generation starts.
+ * Preempts background bookkeeping whenever any foreground generation starts.
  */
 export function handleGenerationStarted() {
     cancelBookkeeperRun('generation_started');
@@ -331,7 +330,7 @@ export function handleGenerationEnded() {
 }
 
 /**
- * Renders trace card on newly rendered AI message and schedules staggered Role 3 bookkeeping.
+ * Renders trace card on newly rendered AI message and schedules background summary queue.
  * @param {number} mesId
  */
 export function handleMessageRendered(mesId) {
@@ -350,7 +349,7 @@ export function handleMessageRendered(mesId) {
 }
 
 /**
- * Refreshes trace card on swipe switch and schedules staggered Role 3 bookkeeping.
+ * Refreshes trace card on swipe switch and schedules background summary queue.
  * @param {number} mesId
  */
 export function handleMessageSwiped(mesId) {
@@ -385,7 +384,11 @@ export function handleChatChanged() {
         const start = Math.max(0, ctx.chat.length - 20);
         for (let i = start; i < ctx.chat.length; i++) {
             const msg = ctx.chat[i];
-            const trace = msg?.extra?.[EXT_KEY];
+            if (!msg) continue;
+            const swipeId = msg.swipe_id;
+            const trace = (typeof swipeId === 'number' && msg.swipe_info?.[swipeId]?.extra?.[EXT_KEY])
+                || msg.extra?.[EXT_KEY]
+                || null;
             if (trace) {
                 renderTraceCardOnMessage(i, trace);
             }
@@ -421,6 +424,20 @@ export function registerEventHandlers() {
 }
 
 /**
+ * Formats the latest turn summary cleanly for `/sd status`.
+ * @param {object|null} last
+ * @returns {string}
+ */
+function formatLastTurnStatus(last) {
+    if (!last) return '暂无上一轮记录';
+    if (last.director?.refused) return '上轮剧情策划被模型拒答';
+    if (last.director?.error) return `上轮剧情策划失败（${last.director.error}）`;
+    if (last.director?.plan?.action === 'write_now') return '上轮剧情策划：直接开写';
+    if (last.director?.plan?.action === 'brief') return '上轮剧情策划：已给出剧情建议';
+    return '上轮已运行';
+}
+
+/**
  * Registers `/sd` Slash Command and optional quick chat action button.
  */
 function registerCommandsAndActions() {
@@ -436,10 +453,10 @@ function registerCommandsAndActions() {
         if (parser?.addCommandObject && SlashCommand?.fromProps) {
             parser.addCommandObject(SlashCommand.fromProps({
                 name: 'sd',
-                helpString: 'Story Director 控制命令：/sd on | off | status | backfill | clear-detox',
+                helpString: '剧情导演助手快捷命令：/sd on（开启）| off（关闭）| status（状态）| backfill（整理旧楼）| clear（清空缓存）',
                 unnamedArgumentList: SlashCommandArgument?.fromProps ? [
                     SlashCommandArgument.fromProps({
-                        description: '子命令: on / off / status / backfill / clear-detox',
+                        description: '子命令：on / off / status / backfill / clear',
                         typeList: [ARGUMENT_TYPE?.STRING ?? 'string'],
                         isRequired: false,
                         defaultValue: 'status',
@@ -453,34 +470,37 @@ function registerCommandsAndActions() {
                         store.chat_enabled = true;
                         await saveChatStore();
                         syncSettingsToDom();
-                        return '[Story Director] 当前聊天已启用。';
+                        return `[${EXT_DISPLAY_NAME}] 当前聊天已开启。`;
                     }
                     if (sub === 'off') {
                         store.chat_enabled = false;
                         await saveChatStore();
                         syncSettingsToDom();
-                        return '[Story Director] 当前聊天已关闭。';
+                        return `[${EXT_DISPLAY_NAME}] 当前聊天已关闭。`;
                     }
-                    if (sub === 'clear-detox') {
+                    if (sub === 'clear' || sub === 'clear-cache' || sub === 'clear-detox') {
                         store.detox_by_hash = {};
                         await saveChatStore();
                         syncSettingsToDom();
-                        return '[Story Director] 已清空当前聊天的脱毒事实缓存。';
+                        return `[${EXT_DISPLAY_NAME}] 已清空当前聊天的旧楼整理缓存（原聊天记录不受影响）。`;
                     }
                     if (sub === 'backfill') {
                         const res = await runManualBackfill();
                         syncSettingsToDom();
-                        const saved = res?.done ?? res?.summarized ?? res?.processed ?? 0;
-                        return `[Story Director] 历史脱毒补全完成（新增 ${saved} 条）。`;
+                        const saved = res?.done ?? 0;
+                        if (res?.error) {
+                            return `[${EXT_DISPLAY_NAME}] 整理旧楼失败：${res.error}`;
+                        }
+                        if (res?.rateLimited) {
+                            return `[${EXT_DISPLAY_NAME}] 接口触发限流，已暂停整理（已完成 ${saved} 条），请稍后再试。`;
+                        }
+                        return `[${EXT_DISPLAY_NAME}] 旧楼整理完成（新增 ${saved} 条事件笔记）。`;
                     }
 
                     const active = isEffectiveEnabled();
                     const cacheLen = Object.keys(store.detox_by_hash || {}).length;
                     const last = getLastTrace();
-                    const lastInfo = last?.director?.plan?.action
-                        ? `上轮决策=${last.director.plan.action}`
-                        : '暂无上轮记录';
-                    return `[Story Director] 状态=${active ? '启用' : '关闭'} | 脱毒缓存=${cacheLen}条 | ${lastInfo}`;
+                    return `[${EXT_DISPLAY_NAME}] 状态：${active ? '已开启' : '已关闭'} | 已整理旧楼：${cacheLen} 条 | ${formatLastTurnStatus(last)}`;
                 },
             }));
         }
@@ -492,7 +512,7 @@ function registerCommandsAndActions() {
         if (typeof ctx.actions?.register === 'function') {
             ctx.actions.register({
                 id: `${EXT_KEY}_quick_toggle`,
-                title: '切换 Story Director（当前聊天）',
+                title: `开关${EXT_DISPLAY_NAME}（当前聊天）`,
                 icon: 'fa-solid fa-clapperboard',
                 placement: 'wand',
                 callback: () => {
@@ -502,7 +522,7 @@ function registerCommandsAndActions() {
                     saveChatStore();
                     syncSettingsToDom();
                     globalThis.toastr?.info?.(
-                        next ? '当前聊天已启用 Story Director' : '当前聊天已关闭 Story Director',
+                        next ? `当前聊天已开启${EXT_DISPLAY_NAME}` : `当前聊天已关闭${EXT_DISPLAY_NAME}`,
                         EXT_DISPLAY_NAME,
                     );
                 },

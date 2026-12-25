@@ -5,7 +5,7 @@ const CONTRASTIVE_MOLD_RE = /(?:不是|并非)[^，。！？\n]{1,32}[，,]?\s*�
 const EM_DASH_RE = /——|—{2,}|—/g;
 const NEAR_MODIFIER_RE = /(?:一种|某种)近乎|几近于|带着(?:一种|某种)[^，。！？\n]{1,12}的/g;
 
-// Silent internal telemetry detectors ONLY. These tokens are NEVER emitted into prompts.
+// Silent internal detectors ONLY. These tokens are NEVER emitted into prompts.
 const STOCK_IMAGERY_PATTERNS = [
     /指节(?:发白|泛白|捏得发白)/g,
     /喉结(?:滚动|上下滚动|微微一动)/g,
@@ -103,8 +103,8 @@ function countMatches(text, regex) {
 }
 
 /**
- * Pure-JS zero-LLM structural cadence & anti-high-IQ-slop telemetry.
- * Emits 100% affirmative structural directives (ZERO banned-word / Pink-Elephant lists).
+ * Pure-JS zero-LLM structural cadence analyzer.
+ * Emits 100% affirmative structural directives (ZERO banned-word lists / zero negation priming).
  *
  * @param {Array<object>} messages
  * @param {number} [windowSize=4]
@@ -142,7 +142,7 @@ export function analyzeCadence(messages, windowSize = 4) {
             nearModifierCount: 0,
             imageryClusterHits: 0,
             positiveDirectives: [],
-            summaryLine: '近0楼遥测: 暂无历史AI回复',
+            summaryLine: '暂无历史回复，待积累后再分析写作节奏',
         };
     }
 
@@ -218,39 +218,52 @@ export function analyzeCadence(messages, windowSize = 4) {
 
     if (poeticZoomoutStreak >= 2 || questionTossStreak >= 2) {
         positiveDirectives.push(
-            '【收尾形态·硬切】在最后一句台词或具体物理动作落地的瞬间戛然而止，直接结束本轮回复。',
+            '【收尾换节奏】在最后一句台词或具体动作落地的瞬间干脆收笔，直接结束本轮回复。',
         );
     }
 
     if (heavyDensityStreak >= 2) {
         positiveDirectives.push(
-            '【呼吸档位·轻白描】提高简短口语对白占比，用平白短句与具体日常动作推进，留出透气感。',
+            '【节奏放轻】提高简短口语对白占比，用平白短句与具体日常动作推进，留出透气感。',
         );
     }
 
     if (contrastiveMoldCount >= 3 || emDashPer1k >= 6 || nearModifierCount >= 2) {
         positiveDirectives.push(
-            '【语态切换·直陈短句】采用利落的主谓宾直陈短句白描，用行动和对话直接推进现场。',
+            '【句式更利落】采用利落的主谓宾直陈短句白描，用行动和对话直接推进现场。',
         );
     }
 
     if (imageryClusterHits >= 3) {
         positiveDirectives.push(
-            '【感官立足·生活化】从当前环境里的普通日常物件、声音与气温切入细节。',
+            '【细节生活化】从当前环境里的普通日常物件、声音与气温切入细节。',
         );
     }
 
-    const lastEnding = endingShapes[endingShapes.length - 1] || 'hard_cut';
-    const summaryLine = [
-        `近${aiTexts.length}楼遥测`,
-        `密度=${densityLevel}(连重${heavyDensityStreak})`,
-        `结尾=${lastEnding}(升华连${poeticZoomoutStreak}/问句连${questionTossStreak})`,
-        `对白=${Math.round(dialogueRatio * 100)}%`,
-        `段均=${avgParagraphLen}字`,
-        `句模=${contrastiveMoldCount + nearModifierCount}`,
-        `破折号=${emDashPer1k}/千字`,
-        `正向指令=${positiveDirectives.length}条`,
-    ].join(' | ');
+    const summaryParts = [];
+    if (densityLevel === 'heavy') {
+        summaryParts.push(heavyDensityStreak >= 2 ? `描写偏密（连续${heavyDensityStreak}轮）` : '描写偏密');
+    } else if (densityLevel === 'light') {
+        summaryParts.push('对话轻快');
+    } else {
+        summaryParts.push('节奏适中');
+    }
+
+    if (poeticZoomoutStreak >= 2) {
+        summaryParts.push(`连续${poeticZoomoutStreak}轮抒情结尾`);
+    } else if (questionTossStreak >= 2) {
+        summaryParts.push(`连续${questionTossStreak}轮问句结尾`);
+    }
+
+    summaryParts.push(`对话占比${Math.round(dialogueRatio * 100)}%`);
+
+    if (positiveDirectives.length > 0) {
+        summaryParts.push(`已生成${positiveDirectives.length}条换节奏提示`);
+    } else {
+        summaryParts.push('当前节奏自然');
+    }
+
+    const summaryLine = `最近${aiTexts.length}轮分析：${summaryParts.join('，')}`;
 
     return {
         analyzedCount: aiTexts.length,

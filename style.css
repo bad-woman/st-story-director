@@ -1,3 +1,14 @@
+.sd-settings .sd-intro {
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+    border-left: 3px solid var(--SmartThemeQuoteColor, #68b5ff);
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.16));
+    font-size: 0.85em;
+    line-height: 1.55;
+    opacity: 0.92;
+}
+
 .sd-settings .sd-topbar {
     display: flex;
     align-items: center;
@@ -15,6 +26,10 @@
     background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.18));
 }
 
+.sd-settings .sd-section-primary {
+    border-color: var(--SmartThemeQuoteColor, rgba(104, 181, 255, 0.35));
+}
+
 .sd-settings .sd-section-head {
     display: flex;
     align-items: center;
@@ -23,6 +38,14 @@
     margin-bottom: 8px;
     font-size: 0.94em;
     color: var(--SmartThemeBodyColor, inherit);
+    flex-wrap: wrap;
+}
+
+.sd-settings .sd-desc {
+    margin: 2px 0 8px;
+    font-size: 0.83em;
+    line-height: 1.5;
+    opacity: 0.8;
 }
 
 .sd-settings .sd-row {
@@ -34,8 +57,14 @@
 
 .sd-settings .sd-row > label,
 .sd-settings .sd-field > label {
-    font-size: 0.86em;
+    font-size: 0.85em;
     opacity: 0.9;
+}
+
+.sd-settings .sd-field-tip {
+    font-size: 0.78em;
+    opacity: 0.72;
+    line-height: 1.4;
 }
 
 .sd-settings .sd-grid-2 {
@@ -56,6 +85,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
 }
 
 .sd-settings .sd-checkbox-grid {
@@ -65,6 +95,260 @@
     margin-top: 6px;
 }
 
+/* 自定义 API 列表与编辑表单 */
+.sd-settings .sd-api-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sd-settings .sd-empty-tip {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    font-size: 0.83em;
+    line-height: 1.5;
+    opacity: 0.82;
+}
+
+.sd-settings .sd-api-card {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    background: rgba(0, 0, 0, 0.12);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.sd-settings .sd-api-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.sd-settings .sd-api-card-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.sd-settings .sd-api-card-url {
+    font-size: 0.8em;
+    opacity: 0.72;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+}
+
+.sd-settings .sd-api-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.sd-settings .sd-api-form {
+    margin-top: 10px;
+    padding: 10px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeQuoteColor, rgba(104, 181, 255, 0.4));
+    background: rgba(0, 0, 0, 0.18);
+}
+
+.sd-settings .sd-form-title {
+    font-weight: 600;
+    font-size: 0.92em;
+    margin-bottom: 4px;
+}
+
+.sd-settings .sd-password-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.sd-settings .sd-password-wrap > input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.sd-settings .sd-icon-btn {
+    flex: 0 0 auto;
+    padding: 4px 10px;
+    min-height: 30px;
+}
+
+.sd-settings .sd-inline-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+}
+
+.sd-settings .sd-form-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+}
+
+.sd-settings .sd-primary-btn {
+    border-color: var(--SmartThemeQuoteColor, rgba(104, 181, 255, 0.55));
+}
+
+.sd-settings .sd-danger-btn {
+    border-color: rgba(248, 81, 73, 0.5);
+}
+
+.sd-settings .sd-model-dropdown {
+    margin-top: 4px;
+    font-size: 0.86em;
+}
+
+/* 三个后台助手卡片 */
+.sd-settings .sd-role-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sd-settings .sd-role-card {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+    background: rgba(0, 0, 0, 0.12);
+}
+
+.sd-settings .sd-role-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.sd-settings .sd-role-sub {
+    font-size: 0.8em;
+    opacity: 0.74;
+}
+
+.sd-settings .sd-model-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+}
+
+.sd-settings .sd-model-input-row > input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.sd-settings .sd-model-input-row > button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+/* 测试与操作状态提示 */
+.sd-settings .sd-status-text {
+    font-size: 0.82em;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.sd-settings .sd-inline-status {
+    margin-top: 6px;
+    font-size: 0.82em;
+    line-height: 1.45;
+    padding: 4px 8px;
+    border-radius: 5px;
+    overflow-wrap: anywhere;
+}
+
+.sd-settings .sd-status-box {
+    margin-top: 8px;
+    padding: 6px 9px;
+    border-radius: 6px;
+    font-size: 0.83em;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.sd-status-ok {
+    color: #56d364;
+    background: rgba(46, 160, 67, 0.16);
+    border: 1px solid rgba(46, 160, 67, 0.45);
+}
+
+.sd-status-err {
+    color: #ff7b72;
+    background: rgba(248, 81, 73, 0.16);
+    border: 1px solid rgba(248, 81, 73, 0.48);
+}
+
+.sd-status-info {
+    opacity: 0.86;
+    background: rgba(130, 130, 130, 0.14);
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+}
+
+.sd-text-ok {
+    color: #56d364;
+}
+
+.sd-text-err {
+    color: #ff7b72;
+}
+
+/* 原生折叠高级区 */
+.sd-settings .sd-advanced {
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+}
+
+.sd-settings .sd-advanced > summary {
+    cursor: pointer;
+    user-select: none;
+    font-size: 0.84em;
+    opacity: 0.82;
+    padding: 2px 0;
+}
+
+.sd-settings .sd-advanced-body {
+    margin-top: 6px;
+    padding-left: 2px;
+}
+
+.sd-settings .sd-advanced-section {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.14));
+    border-radius: 8px;
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.14));
+}
+
+.sd-settings .sd-advanced-section > summary {
+    cursor: pointer;
+    user-select: none;
+    font-weight: 600;
+    font-size: 0.9em;
+    opacity: 0.9;
+}
+
+.sd-settings .sd-advanced-section-body {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.12));
+}
+
+/* 徽章与按钮 */
 .sd-settings .sd-badges {
     display: flex;
     flex-wrap: wrap;
@@ -77,7 +361,7 @@
     align-items: center;
     padding: 2px 8px;
     border-radius: 999px;
-    font-size: 0.8em;
+    font-size: 0.78em;
     line-height: 1.5;
     border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
 }
@@ -115,16 +399,20 @@
 }
 
 .sd-settings .sd-mini-btn {
-    padding: 2px 8px;
+    padding: 3px 8px;
     font-size: 0.8em;
+    min-height: 28px;
 }
 
 .sd-settings .sd-hint {
     margin-top: 6px;
     font-size: 0.82em;
-    opacity: 0.78;
+    opacity: 0.8;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
 }
 
+/* 悬浮运行状态条 */
 .sd-live-banner {
     position: fixed;
     left: 50%;
@@ -171,6 +459,7 @@
     flex-shrink: 0;
 }
 
+/* 开写前审核弹窗 */
 .sd-review-popup {
     display: flex;
     flex-direction: column;
@@ -199,6 +488,7 @@
     resize: vertical;
 }
 
+/* 消息下方折叠记录卡 */
 .sd-trace-card {
     margin-top: 8px;
     padding: 6px 10px;
@@ -209,11 +499,15 @@
     color: var(--SmartThemeBodyColor, inherit);
 }
 
+.sd-trace-card-error {
+    border-color: rgba(248, 81, 73, 0.5);
+}
+
 .sd-trace-card > summary {
     cursor: pointer;
     user-select: none;
     font-weight: 600;
-    opacity: 0.88;
+    opacity: 0.9;
 }
 
 .sd-trace-body {
@@ -231,14 +525,50 @@
     padding: 0;
 }
 
+.sd-trace-error {
+    padding: 6px 8px;
+    border-radius: 5px;
+    color: #ff7b72;
+    background: rgba(248, 81, 73, 0.14);
+    border: 1px solid rgba(248, 81, 73, 0.45);
+    overflow-wrap: anywhere;
+}
+
+.sd-trace-warn {
+    padding: 4px 8px;
+    border-radius: 5px;
+    color: #e3b341;
+    background: rgba(210, 153, 34, 0.14);
+    border: 1px solid rgba(210, 153, 34, 0.4);
+}
+
 .sd-trace-muted {
     opacity: 0.72;
     font-size: 0.92em;
 }
 
+/* 手机端窄屏适配 */
 @media (max-width: 640px) {
     .sd-settings .sd-grid-2,
     .sd-settings .sd-grid-3 {
         grid-template-columns: 1fr;
+    }
+
+    .sd-settings .sd-model-input-row {
+        flex-wrap: wrap;
+    }
+
+    .sd-settings .sd-model-input-row > input {
+        flex: 1 1 100%;
+    }
+
+    .sd-settings .sd-api-card-top {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+
+    .sd-settings .sd-mini-btn,
+    .sd-settings .sd-icon-btn {
+        min-height: 32px;
     }
 }

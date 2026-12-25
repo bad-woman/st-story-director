@@ -1,4 +1,4 @@
-import { EXT_KEY } from './constants.js';
+import { EXT_DISPLAY_NAME } from './constants.js';
 import {
     getContext,
     getSettings,
@@ -6,13 +6,67 @@ import {
     getChatStore,
     saveChatStore,
     isEffectiveEnabled,
+    getCustomApis,
+    getCustomApiById,
+    upsertCustomApi,
+    deleteCustomApi,
 } from './state.js';
 import { detectEcosystem } from './ecosystem_bridge.js';
-import { getAvailableConnectionProfiles } from './llm_client.js';
+import {
+    getAvailableConnectionProfiles,
+    normalizeApiBaseUrl,
+    fetchCustomApiModels,
+    testCustomApiConnection,
+    testRoleConnection,
+} from './llm_client.js';
 import { runManualBackfill, cancelBookkeeperRun } from './bookkeeper_queue.js';
 
 const BANNER_ID = 'sd-live-status-banner';
 let currentStopCallback = null;
+let formFetchedModels = [];
+const apiCardStatusMap = new Map();
+
+const ROLE_CONFIGS = [
+    {
+        key: 'director',
+        label: '剧情策划',
+        profileSettingKey: 'directorProfile',
+        modelSettingKey: 'directorModel',
+        profileSelectId: 'sd_director_profile',
+        modelInputId: 'sd_director_model',
+        modelSelectId: 'sd_director_model_select',
+        datalistId: 'sd_director_models_list',
+        fetchBtnId: 'sd_btn_fetch_director_models',
+        testBtnId: 'sd_btn_test_director',
+        statusId: 'sd_director_test_status',
+    },
+    {
+        key: 'npc',
+        label: '配角扮演',
+        profileSettingKey: 'npcSandboxProfile',
+        modelSettingKey: 'npcModel',
+        profileSelectId: 'sd_npc_profile',
+        modelInputId: 'sd_npc_model',
+        modelSelectId: 'sd_npc_model_select',
+        datalistId: 'sd_npc_models_list',
+        fetchBtnId: 'sd_btn_fetch_npc_models',
+        testBtnId: 'sd_btn_test_npc',
+        statusId: 'sd_npc_test_status',
+    },
+    {
+        key: 'bookkeeper',
+        label: '前情整理',
+        profileSettingKey: 'bookkeeperProfile',
+        modelSettingKey: 'bookkeeperModel',
+        profileSelectId: 'sd_bookkeeper_profile',
+        modelInputId: 'sd_bookkeeper_model',
+        modelSelectId: 'sd_bookkeeper_model_select',
+        datalistId: 'sd_bookkeeper_models_list',
+        fetchBtnId: 'sd_btn_fetch_bookkeeper_models',
+        testBtnId: 'sd_btn_test_bookkeeper',
+        statusId: 'sd_bookkeeper_test_status',
+    },
+];
 
 /**
  * Escapes HTML entities safely for DOM rendering.
@@ -29,6 +83,125 @@ function escapeHtml(str) {
 }
 
 /**
+ * Deduplicates and cleans a model name array while preserving order.
+ * @param {string[]} list
+ * @returns {string[]}
+ */
+function uniqueModels(list) {
+    const out = [];
+    const seen = new Set();
+    for (const item of list || []) {
+        const m = String(item || '').trim();
+        if (!m || seen.has(m)) continue;
+        seen.add(m);
+        out.push(m);
+    }
+    return out;
+}
+
+/**
+ * Formats a test result message cleanly with latency when not already present.
+ * @param {{ ok?: boolean, message?: string, error?: string, latencyMs?: number }} res
+ * @returns {string}
+ */
+function formatTestResult(res) {
+    const base = String(res?.message || res?.error || (res?.ok ? '连接正常' : '连接失败')).trim();
+    const hasLatency = /\d+\s*ms/i.test(base) || /\d+(?:\.\d+)?\s*秒/.test(base);
+    if (res?.ok && typeof res?.latencyMs === 'number' && res.latencyMs > 0 && !hasLatency) {
+        return `${base}（耗时 ${res.latencyMs}ms）`;
+    }
+    return base;
+}
+
+/**
+ * Derives a readable fallback API name from its URL when user leaves name blank.
+ * @param {string} baseUrl
+ * @returns {string}
+ */
+function deriveApiName(baseUrl) {
+    try {
+        const parsed = new URL(baseUrl);
+        return parsed.host || '自定义接口';
+    } catch {
+        return '自定义接口';
+    }
+}
+
+/**
+ * Sets inline box status styling (`ok` | `err` | `info` | `none`).
+ * @param {HTMLElement|null} el
+ * @param {'ok'|'err'|'info'|'none'} state
+ * @param {string} text
+ * @param {string} baseClass
+ */
+function setStatusBox(el, state, text, baseClass = 'sd-inline-status') {
+    if (!el) return;
+    if (state === 'none' || !text) {
+        el.style.display = 'none';
+        el.textContent = '';
+        el.className = baseClass;
+        return;
+    }
+    const cls = state === 'ok' ? 'sd-status-ok' : state === 'err' ? 'sd-status-err' : 'sd-status-info';
+    el.className = `${baseClass} ${cls}`;
+    el.textContent = text;
+    el.style.display = 'block';
+}
+
+/**
+ * Translates thinking effort code into plain Chinese label.
+ * @param {string} effort
+ * @returns {string}
+ */
+function formatEffortLabel(effort) {
+    const map = {
+        minimal: '极低思考',
+        low: '低思考',
+        medium: '中思考',
+    };
+    return map[effort] || '默认思考';
+}
+
+/**
+ * Translates internal skip reasons to user-friendly Chinese.
+ * @param {string} reason
+ * @returns {string}
+ */
+function formatSkipReason(reason) {
+    if (reason === 'disabled') return '已关闭';
+    if (reason === 'yielded_to_stepped_thinking') return '已避让 Stepped Thinking';
+    return reason || '已跳过';
+}
+
+/**
+ * Translates internal or network error codes to clear plain Chinese.
+ * @param {string|null|undefined} err
+ * @param {boolean} refused
+ * @returns {string}
+ */
+function formatDirectorError(err, refused) {
+    const raw = String(err || '').trim();
+    if (refused) {
+        if (!raw || raw === 'empty') return '模型返回了空白内容';
+        if (raw === 'soft_refusal_prefix' || raw === 'policy_boilerplate') {
+            return '模型触发内容审核拒绝回答（可在“高级：其他插件兼容与虚构创作说明”里补充创作说明，或更换模型）';
+        }
+        if (raw.startsWith('blocked:')) {
+            return `模型内容审核拦截（${raw.slice(8)}）`;
+        }
+        return `模型拒绝回答（${raw}）`;
+    }
+    if (!raw || raw === 'director_failed') return '接口没有返回有效结果，请点设置面板中的“测试”排查连接';
+    if (raw === 'timeout') return '请求超时（接口响应太慢，建议换更快的模型或降低思考深度）';
+    if (raw === 'aborted') return '已手动跳过或中断';
+    if (raw === 'missing_st_context') return '酒馆尚未初始化完成';
+    if (raw === 'unparseable_json' || raw === 'no_structured_output' || raw === 'primary_unparsed') {
+        return '模型没有按要求返回结构化内容（建议换一个更稳定的模型）';
+    }
+    return raw;
+}
+
+/**
  * Loads `settings.html` relative to module location so install path depth never breaks loading.
  * @returns {Promise<string>}
  */
@@ -36,46 +209,298 @@ async function loadSettingsHtml() {
     const htmlUrl = new URL('../settings.html', import.meta.url);
     const resp = await fetch(htmlUrl);
     if (!resp.ok) {
-        throw new Error(`Failed to load settings.html (${resp.status})`);
+        throw new Error(`加载 settings.html 失败 (${resp.status})`);
     }
     return await resp.text();
 }
 
 /**
- * Populates the 3 Connection Profile `<select>` controls dynamically.
+ * Populates a datalist and an optional quick-pick select dropdown with models.
+ * @param {string} datalistId
+ * @param {string} selectId
+ * @param {string[]} models
+ * @param {string} currentValue
+ */
+function populateModelCandidates(datalistId, selectId, models, currentValue) {
+    const list = uniqueModels(models);
+    const datalistEl = document.getElementById(datalistId);
+    if (datalistEl) {
+        datalistEl.innerHTML = '';
+        for (const m of list) {
+            const opt = document.createElement('option');
+            opt.value = m;
+            datalistEl.appendChild(opt);
+        }
+    }
+
+    const selectEl = document.getElementById(selectId);
+    if (!selectEl) return;
+
+    if (list.length === 0) {
+        selectEl.innerHTML = '';
+        selectEl.style.display = 'none';
+        return;
+    }
+
+    selectEl.innerHTML = '';
+    const placeholderOpt = document.createElement('option');
+    placeholderOpt.value = '';
+    placeholderOpt.textContent = `-- 从已获取的 ${list.length} 个模型中快速点选 --`;
+    selectEl.appendChild(placeholderOpt);
+
+    let matched = false;
+    for (const m of list) {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = m;
+        selectEl.appendChild(opt);
+        if (m === currentValue) matched = true;
+    }
+
+    selectEl.value = matched ? currentValue : '';
+    selectEl.style.display = 'block';
+}
+
+/**
+ * Renders the saved Custom APIs list inside `#sd_api_list`.
+ */
+export function renderCustomApiList() {
+    if (typeof document === 'undefined') return;
+    const container = document.getElementById('sd_api_list');
+    if (!container) return;
+
+    const apis = getCustomApis();
+    if (apis.length === 0) {
+        container.innerHTML = `
+            <div class="sd-empty-tip">
+                如果不想跟酒馆共用同一个模型，可以点上方按钮添加中转站 / DeepSeek / OpenRouter / 本地反代等 OpenAI 兼容接口。
+            </div>
+        `;
+        return;
+    }
+
+    container.innerHTML = apis.map((api) => {
+        const modelCount = Array.isArray(api.models) ? api.models.length : 0;
+        const countBadge = modelCount > 0
+            ? `<span class="sd-badge sd-badge-synergy">已获取 ${modelCount} 个模型</span>`
+            : '<span class="sd-badge sd-badge-muted">未拉取模型</span>';
+        const defaultBadge = api.defaultModel
+            ? `<span class="sd-badge sd-badge-ok">默认：${escapeHtml(api.defaultModel)}</span>`
+            : '';
+        const cardStatus = apiCardStatusMap.get(api.id);
+        const statusCls = cardStatus?.state === 'ok'
+            ? 'sd-status-ok'
+            : cardStatus?.state === 'err'
+                ? 'sd-status-err'
+                : 'sd-status-info';
+        const statusHtml = cardStatus?.text
+            ? `<div class="sd-inline-status ${statusCls}" data-status-for="${escapeHtml(api.id)}">${escapeHtml(cardStatus.text)}</div>`
+            : `<div class="sd-inline-status" data-status-for="${escapeHtml(api.id)}" style="display:none;"></div>`;
+
+        return `
+            <div class="sd-api-card" data-api-id="${escapeHtml(api.id)}">
+                <div class="sd-api-card-top">
+                    <div class="sd-api-card-title">
+                        <strong>${escapeHtml(api.name || '未命名接口')}</strong>
+                        ${countBadge}
+                        ${defaultBadge}
+                    </div>
+                    <div class="sd-api-card-actions">
+                        <button type="button" class="menu_button sd-mini-btn" data-action="edit" data-api-id="${escapeHtml(api.id)}">编辑</button>
+                        <button type="button" class="menu_button sd-mini-btn" data-action="test" data-api-id="${escapeHtml(api.id)}">测试</button>
+                        <button type="button" class="menu_button sd-mini-btn sd-danger-btn" data-action="delete" data-api-id="${escapeHtml(api.id)}">删除</button>
+                    </div>
+                </div>
+                <div class="sd-api-card-url" title="${escapeHtml(api.baseUrl || '')}">${escapeHtml(api.baseUrl || '')}</div>
+                ${statusHtml}
+            </div>
+        `;
+    }).join('');
+}
+
+/**
+ * Opens the Add / Edit Custom API inline form.
+ * @param {object|null} api
+ */
+function openApiForm(api = null) {
+    const form = document.getElementById('sd_api_form');
+    if (!form) return;
+
+    const titleEl = document.getElementById('sd_api_form_title');
+    const idEl = document.getElementById('sd_api_edit_id');
+    const nameEl = document.getElementById('sd_api_name');
+    const urlEl = document.getElementById('sd_api_url');
+    const keyEl = document.getElementById('sd_api_key');
+    const keyToggleEl = document.getElementById('sd_api_key_toggle');
+    const defaultModelEl = document.getElementById('sd_api_default_model');
+    const modelsStatusEl = document.getElementById('sd_api_models_status');
+    const testResultEl = document.getElementById('sd_api_test_result');
+
+    if (api) {
+        if (titleEl) titleEl.textContent = `编辑自定义 API：${api.name || ''}`;
+        if (idEl) idEl.value = api.id || '';
+        if (nameEl) nameEl.value = api.name || '';
+        if (urlEl) urlEl.value = api.baseUrl || '';
+        if (keyEl) keyEl.value = api.apiKey || '';
+        if (defaultModelEl) defaultModelEl.value = api.defaultModel || '';
+        formFetchedModels = uniqueModels(api.models || []);
+    } else {
+        if (titleEl) titleEl.textContent = '添加自定义 API';
+        if (idEl) idEl.value = '';
+        if (nameEl) nameEl.value = '';
+        if (urlEl) urlEl.value = '';
+        if (keyEl) keyEl.value = '';
+        if (defaultModelEl) defaultModelEl.value = '';
+        formFetchedModels = [];
+    }
+
+    if (keyEl) keyEl.type = 'password';
+    if (keyToggleEl) keyToggleEl.innerHTML = '<i class="fa-solid fa-eye"></i>';
+
+    if (modelsStatusEl) {
+        modelsStatusEl.className = 'sd-status-text';
+        modelsStatusEl.textContent = formFetchedModels.length > 0
+            ? `已保存 ${formFetchedModels.length} 个候选模型`
+            : '';
+    }
+
+    populateModelCandidates(
+        'sd_api_form_models_list',
+        'sd_api_default_model_select',
+        formFetchedModels,
+        defaultModelEl?.value || '',
+    );
+    setStatusBox(testResultEl, 'none', '', 'sd-status-box');
+
+    form.style.display = 'block';
+    nameEl?.focus?.();
+}
+
+/**
+ * Hides and clears the Add / Edit Custom API form.
+ */
+function closeApiForm() {
+    const form = document.getElementById('sd_api_form');
+    if (form) form.style.display = 'none';
+    const idEl = document.getElementById('sd_api_edit_id');
+    if (idEl) idEl.value = '';
+    formFetchedModels = [];
+    setStatusBox(document.getElementById('sd_api_test_result'), 'none', '', 'sd-status-box');
+}
+
+/**
+ * Syncs one role's model input placeholder, datalist, quick-select dropdown, and fetch button.
+ * @param {typeof ROLE_CONFIGS[number]} role
+ * @param {Array<{ id: string, name: string, model: string }>} stProfiles
+ */
+function syncRoleModelControls(role, stProfiles) {
+    const settings = getSettings();
+    const profileChoice = String(settings[role.profileSettingKey] || 'inherit');
+    const modelValue = String(settings[role.modelSettingKey] || '');
+
+    const inputEl = document.getElementById(role.modelInputId);
+    const fetchBtn = document.getElementById(role.fetchBtnId);
+
+    if (inputEl && inputEl.value !== modelValue) {
+        inputEl.value = modelValue;
+    }
+
+    if (profileChoice.startsWith('custom:')) {
+        const apiId = profileChoice.slice('custom:'.length);
+        const api = getCustomApiById(apiId);
+        if (fetchBtn) fetchBtn.style.display = 'inline-block';
+
+        const candidates = uniqueModels([
+            ...(api?.defaultModel ? [api.defaultModel] : []),
+            ...(Array.isArray(api?.models) ? api.models : []),
+        ]);
+        populateModelCandidates(role.datalistId, role.modelSelectId, candidates, modelValue);
+
+        if (inputEl) {
+            if (api?.defaultModel) {
+                inputEl.placeholder = `留空=用该接口默认模型（${api.defaultModel}）；也可点选或手填其他模型`;
+            } else if (candidates.length > 0) {
+                inputEl.placeholder = `留空=用首个模型（${candidates[0]}）；也可点选或手填`;
+            } else {
+                inputEl.placeholder = '请填写模型名，或点右侧“拉取模型”获取列表';
+            }
+        }
+        return;
+    }
+
+    if (fetchBtn) fetchBtn.style.display = 'none';
+    populateModelCandidates(role.datalistId, role.modelSelectId, [], '');
+
+    if (profileChoice === 'inherit') {
+        if (inputEl) {
+            inputEl.placeholder = '留空=跟酒馆当前模型相同；也可填其他模型名（同中转站直接切模型）';
+        }
+        return;
+    }
+
+    const matchedProfile = (stProfiles || []).find((p) => p.id === profileChoice);
+    if (inputEl) {
+        inputEl.placeholder = matchedProfile?.model
+            ? `留空=使用该预设模型（${matchedProfile.model}）；也可手填覆盖`
+            : '留空=使用该预设默认模型；也可手填其他模型名';
+    }
+}
+
+/**
+ * Populates the 3 role profile `<select>` controls grouped by Inherit / Custom APIs / ST Profiles.
  */
 function populateProfileSelects() {
     if (typeof document === 'undefined') return;
-    const profiles = getAvailableConnectionProfiles();
+    const customApis = getCustomApis();
+    const stProfiles = getAvailableConnectionProfiles();
     const settings = getSettings();
 
-    const pairs = [
-        ['sd_director_profile', settings.directorProfile || 'inherit'],
-        ['sd_npc_profile', settings.npcSandboxProfile || 'inherit'],
-        ['sd_bookkeeper_profile', settings.bookkeeperProfile || 'inherit'],
-    ];
-
-    for (const [id, currentVal] of pairs) {
-        const el = document.getElementById(id);
+    for (const role of ROLE_CONFIGS) {
+        const el = document.getElementById(role.profileSelectId);
         if (!el) continue;
+
+        const currentVal = String(settings[role.profileSettingKey] || 'inherit');
         el.innerHTML = '';
 
         const inheritOpt = document.createElement('option');
         inheritOpt.value = 'inherit';
-        inheritOpt.textContent = '跟随当前激活连接 (inherit)';
+        inheritOpt.textContent = '跟随酒馆当前接口（无需配置）';
         el.appendChild(inheritOpt);
 
         let found = currentVal === 'inherit';
-        for (const p of profiles) {
-            const opt = document.createElement('option');
-            opt.value = p.id;
-            const modelTag = p.model ? ` [${p.model}]` : '';
-            opt.textContent = `${p.name}${modelTag}`;
-            el.appendChild(opt);
-            if (p.id === currentVal) found = true;
+
+        if (customApis.length > 0) {
+            const customGroup = document.createElement('optgroup');
+            customGroup.label = '自定义 API';
+            for (const api of customApis) {
+                const val = `custom:${api.id}`;
+                const opt = document.createElement('option');
+                opt.value = val;
+                const modelTag = api.defaultModel ? `（${api.defaultModel}）` : '';
+                opt.textContent = `${api.name || '未命名接口'}${modelTag}`;
+                customGroup.appendChild(opt);
+                if (val === currentVal) found = true;
+            }
+            el.appendChild(customGroup);
+        }
+
+        if (stProfiles.length > 0) {
+            const stGroup = document.createElement('optgroup');
+            stGroup.label = '酒馆连接预设';
+            for (const p of stProfiles) {
+                const opt = document.createElement('option');
+                opt.value = p.id;
+                const modelTag = p.model ? `（${p.model}）` : '';
+                opt.textContent = `${p.name}${modelTag}`;
+                stGroup.appendChild(opt);
+                if (p.id === currentVal) found = true;
+            }
+            el.appendChild(stGroup);
         }
 
         el.value = found ? currentVal : 'inherit';
+
+        syncRoleModelControls(role, stProfiles);
     }
 }
 
@@ -87,6 +512,7 @@ export function syncSettingsToDom() {
     const settings = getSettings();
     const store = getChatStore();
 
+    renderCustomApiList();
     populateProfileSelects();
 
     const setChecked = (id, val) => {
@@ -102,8 +528,8 @@ export function syncSettingsToDom() {
     setValue('sd_chat_override', store.chat_enabled === true ? 'on' : store.chat_enabled === false ? 'off' : 'default');
 
     setChecked('sd_enable_role1', settings.enableRole1Director);
-    setValue('sd_director_effort', settings.directorThinkingEffort);
-    setValue('sd_posture', settings.delegationPosture);
+    setValue('sd_director_effort', settings.directorThinkingEffort ?? '');
+    setValue('sd_posture', settings.delegationPosture || 'balanced');
     setChecked('sd_scan_wi', settings.scanUntriggeredWorldInfo);
     setChecked('sd_review_before_write', settings.reviewBeforeWrite);
     setValue('sd_max_brief_chars', settings.maxBriefChars);
@@ -111,7 +537,7 @@ export function syncSettingsToDom() {
     setChecked('sd_enable_role2', settings.enableRole2Override);
     setValue('sd_role2_model', settings.role2ModelOverride);
     setValue('sd_role2_rotate', settings.role2RotateEvery);
-    setValue('sd_role2_effort', settings.role2ReasoningEffort);
+    setValue('sd_role2_effort', settings.role2ReasoningEffort ?? '');
 
     setChecked('sd_enable_detox', settings.enableContextDetox);
     setValue('sd_detox_keep', settings.detoxKeepRecent);
@@ -120,13 +546,14 @@ export function syncSettingsToDom() {
     setChecked('sd_reuse_qvink', settings.reuseQvinkSummaries);
     setChecked('sd_enable_bookkeeper', settings.enableAsyncBookkeeper);
     setValue('sd_bookkeeper_batch', settings.bookkeeperBatchSize);
+    setValue('sd_bookkeeper_effort', settings.bookkeeperThinkingEffort ?? '');
 
     setChecked('sd_enable_cadence', settings.enableCadenceTelemetry);
     setValue('sd_cadence_window', settings.cadenceWindow);
 
     setChecked('sd_enable_npc', settings.enableNpcSandbox);
     setValue('sd_max_npc', settings.maxNpcAgents);
-    setValue('sd_npc_effort', settings.npcThinkingEffort);
+    setValue('sd_npc_effort', settings.npcThinkingEffort ?? '');
     setValue('sd_max_concurrency', settings.maxConcurrency);
 
     setChecked('sd_yield_stepped', settings.autoYieldSteppedThinking);
@@ -136,19 +563,19 @@ export function syncSettingsToDom() {
     const cacheCountEl = document.getElementById('sd_detox_cache_count');
     if (cacheCountEl) {
         const count = Object.keys(store.detox_by_hash || {}).length;
-        cacheCountEl.textContent = `当前聊天已缓存 ${count} 条脱毒事实摘要`;
+        cacheCountEl.textContent = `当前聊天已整理 ${count} 条旧楼笔记`;
     }
 
     const statusBadge = document.getElementById('sd_effective_badge');
     if (statusBadge) {
         const active = isEffectiveEnabled();
-        statusBadge.textContent = active ? '当前聊天：已启用' : '当前聊天：已关闭';
+        statusBadge.textContent = active ? '当前聊天：已开启' : '当前聊天：已关闭';
         statusBadge.className = `sd-badge ${active ? 'sd-badge-ok' : 'sd-badge-muted'}`;
     }
 }
 
 /**
- * Refreshes live Ecosystem Synergy & Conflict badges inside settings drawer.
+ * Refreshes live Ecosystem compatibility badges inside settings drawer in plain Chinese.
  */
 export function refreshEcosystemBadges() {
     if (typeof document === 'undefined') return;
@@ -160,22 +587,22 @@ export function refreshEcosystemBadges() {
     const badges = [];
 
     if (eco.stMemoryEnhancement?.present) {
-        const modeText = eco.stMemoryEnhancement.stepByStep ? '分步独立API·协同错峰10s' : '内联填表·协同保标签';
-        badges.push({ label: `记忆表格 (${modeText})`, cls: 'sd-badge-synergy' });
+        const modeText = eco.stMemoryEnhancement.stepByStep ? '分步模式·已自动错峰' : '内联填表·已保留表格格式';
+        badges.push({ label: `记忆表格插件（${modeText}）`, cls: 'sd-badge-synergy' });
     }
     if (eco.mvu?.present) {
-        badges.push({ label: 'MVU 变量·只读协同', cls: 'sd-badge-synergy' });
+        badges.push({ label: 'MVU 变量插件（已自动读取）', cls: 'sd-badge-synergy' });
     }
     if (eco.guidedGenerations?.present) {
-        badges.push({ label: `Guided (${eco.guidedGenerations.guideCount}条引导·协同)`, cls: 'sd-badge-synergy' });
+        badges.push({ label: `Guided 引导（${eco.guidedGenerations.guideCount} 条引导·自动配合）`, cls: 'sd-badge-synergy' });
     }
     if (eco.memoryBooks?.present) {
-        badges.push({ label: 'MemoryBooks·世界书协同', cls: 'sd-badge-synergy' });
+        badges.push({ label: 'MemoryBooks 记忆书（已自动读取）', cls: 'sd-badge-synergy' });
     }
     if (eco.qvinkMemory?.present) {
         const qLabel = settings.reuseQvinkSummaries
-            ? 'qvink_memory·复用摘要/避让忽略标'
-            : 'qvink_memory·避让忽略标';
+            ? 'qvink_memory（直接复用已有摘要）'
+            : 'qvink_memory（自动避开隐藏楼层）';
         badges.push({ label: qLabel, cls: 'sd-badge-synergy' });
     }
     if (eco.steppedThinking?.present) {
@@ -183,20 +610,20 @@ export function refreshEcosystemBadges() {
             ? (settings.autoYieldSteppedThinking ? 'sd-badge-warn' : 'sd-badge-danger')
             : 'sd-badge-muted';
         const stText = eco.steppedThinking.enabled
-            ? (settings.autoYieldSteppedThinking ? 'SteppedThinking·已自动避让Role1' : 'SteppedThinking·可能双重前置思考')
-            : 'SteppedThinking·未开启';
+            ? (settings.autoYieldSteppedThinking ? 'Stepped Thinking（已自动暂停剧情策划）' : 'Stepped Thinking（注意：可能会重复前置思考）')
+            : 'Stepped Thinking（未开启）';
         badges.push({ label: stText, cls: stCls });
     }
     if (eco.amily2?.present) {
         const amCls = settings.autoYieldAmily2Detox ? 'sd-badge-warn' : 'sd-badge-danger';
         const amText = settings.autoYieldAmily2Detox
-            ? 'Amily2·已自动避让脱毒'
-            : 'Amily2·注意楼层隐藏冲突';
+            ? 'Amily2（已自动暂停旧剧情精简）'
+            : 'Amily2（注意：可能与旧剧情精简重叠）';
         badges.push({ label: amText, cls: amCls });
     }
 
     if (badges.length === 0) {
-        badges.push({ label: '未检测到其他记忆/导演插件（独立运行）', cls: 'sd-badge-muted' });
+        badges.push({ label: '未检测到其他记忆或剧情插件（当前独立运行）', cls: 'sd-badge-muted' });
     }
 
     container.innerHTML = badges
@@ -205,10 +632,360 @@ export function refreshEcosystemBadges() {
 }
 
 /**
+ * Binds Custom API add/edit/list/test/fetch events.
+ */
+function bindCustomApiEvents() {
+    const addBtn = document.getElementById('sd_btn_add_api');
+    const cancelBtn = document.getElementById('sd_btn_cancel_api');
+    const saveBtn = document.getElementById('sd_btn_save_api');
+    const testBtn = document.getElementById('sd_btn_test_api');
+    const fetchBtn = document.getElementById('sd_btn_fetch_api_models');
+    const keyToggleBtn = document.getElementById('sd_api_key_toggle');
+    const keyInput = document.getElementById('sd_api_key');
+    const defaultModelInput = document.getElementById('sd_api_default_model');
+    const defaultModelSelect = document.getElementById('sd_api_default_model_select');
+    const apiListEl = document.getElementById('sd_api_list');
+
+    if (addBtn) {
+        addBtn.addEventListener('click', () => openApiForm(null));
+    }
+
+    if (cancelBtn) {
+        cancelBtn.addEventListener('click', () => closeApiForm());
+    }
+
+    if (keyToggleBtn && keyInput) {
+        keyToggleBtn.addEventListener('click', () => {
+            const isHidden = keyInput.type === 'password';
+            keyInput.type = isHidden ? 'text' : 'password';
+            keyToggleBtn.innerHTML = isHidden
+                ? '<i class="fa-solid fa-eye-slash"></i>'
+                : '<i class="fa-solid fa-eye"></i>';
+        });
+    }
+
+    if (defaultModelSelect && defaultModelInput) {
+        defaultModelSelect.addEventListener('change', () => {
+            if (defaultModelSelect.value) {
+                defaultModelInput.value = defaultModelSelect.value;
+            }
+        });
+        defaultModelInput.addEventListener('input', () => {
+            const val = defaultModelInput.value.trim();
+            const hasOpt = Array.from(defaultModelSelect.options).some((o) => o.value === val);
+            defaultModelSelect.value = hasOpt ? val : '';
+        });
+    }
+
+    if (fetchBtn) {
+        fetchBtn.addEventListener('click', async () => {
+            const urlEl = document.getElementById('sd_api_url');
+            const modelsStatusEl = document.getElementById('sd_api_models_status');
+            const baseUrl = String(urlEl?.value || '').trim();
+            const apiKey = String(keyInput?.value || '').trim();
+
+            if (!baseUrl) {
+                if (modelsStatusEl) {
+                    modelsStatusEl.className = 'sd-status-text sd-text-err';
+                    modelsStatusEl.textContent = '请先填写 API 地址';
+                }
+                return;
+            }
+
+            fetchBtn.disabled = true;
+            if (modelsStatusEl) {
+                modelsStatusEl.className = 'sd-status-text';
+                modelsStatusEl.textContent = '正在获取模型列表...';
+            }
+
+            try {
+                const res = await fetchCustomApiModels({ baseUrl, apiKey });
+                if (res.ok && Array.isArray(res.models) && res.models.length > 0) {
+                    formFetchedModels = uniqueModels(res.models);
+                    if (defaultModelInput && !defaultModelInput.value.trim() && formFetchedModels.length === 1) {
+                        defaultModelInput.value = formFetchedModels[0];
+                    }
+                    populateModelCandidates(
+                        'sd_api_form_models_list',
+                        'sd_api_default_model_select',
+                        formFetchedModels,
+                        defaultModelInput?.value.trim() || '',
+                    );
+                    if (modelsStatusEl) {
+                        modelsStatusEl.className = 'sd-status-text sd-text-ok';
+                        modelsStatusEl.textContent = `已获取 ${formFetchedModels.length} 个模型，可在下方点选`;
+                    }
+                } else {
+                    if (modelsStatusEl) {
+                        modelsStatusEl.className = 'sd-status-text sd-text-err';
+                        modelsStatusEl.textContent = res.error || '没有获取到模型，也可以直接在下方手动输入模型名';
+                    }
+                }
+            } catch (err) {
+                if (modelsStatusEl) {
+                    modelsStatusEl.className = 'sd-status-text sd-text-err';
+                    modelsStatusEl.textContent = `获取失败：${err?.message || err}`;
+                }
+            } finally {
+                fetchBtn.disabled = false;
+            }
+        });
+    }
+
+    if (testBtn) {
+        testBtn.addEventListener('click', async () => {
+            const urlEl = document.getElementById('sd_api_url');
+            const testResultEl = document.getElementById('sd_api_test_result');
+            const baseUrl = String(urlEl?.value || '').trim();
+            const apiKey = String(keyInput?.value || '').trim();
+            const model = String(defaultModelInput?.value || '').trim();
+
+            if (!baseUrl) {
+                setStatusBox(testResultEl, 'err', '请先填写 API 地址', 'sd-status-box');
+                return;
+            }
+
+            testBtn.disabled = true;
+            setStatusBox(testResultEl, 'info', '正在测试连接...', 'sd-status-box');
+            try {
+                const res = await testCustomApiConnection({ baseUrl, apiKey, model });
+                if (res.ok && Array.isArray(res.models) && res.models.length > 0 && formFetchedModels.length === 0) {
+                    formFetchedModels = uniqueModels(res.models);
+                    populateModelCandidates(
+                        'sd_api_form_models_list',
+                        'sd_api_default_model_select',
+                        formFetchedModels,
+                        model,
+                    );
+                }
+                setStatusBox(
+                    testResultEl,
+                    res.ok ? 'ok' : 'err',
+                    formatTestResult(res),
+                    'sd-status-box',
+                );
+            } catch (err) {
+                setStatusBox(testResultEl, 'err', `测试出错：${err?.message || err}`, 'sd-status-box');
+            } finally {
+                testBtn.disabled = false;
+            }
+        });
+    }
+
+    if (saveBtn) {
+        saveBtn.addEventListener('click', () => {
+            const idEl = document.getElementById('sd_api_edit_id');
+            const nameEl = document.getElementById('sd_api_name');
+            const urlEl = document.getElementById('sd_api_url');
+            const testResultEl = document.getElementById('sd_api_test_result');
+
+            const rawUrl = String(urlEl?.value || '').trim();
+            if (!rawUrl) {
+                setStatusBox(testResultEl, 'err', '请填写 API 地址后再保存', 'sd-status-box');
+                return;
+            }
+
+            const normalizedUrl = normalizeApiBaseUrl(rawUrl);
+            const rawName = String(nameEl?.value || '').trim();
+            const name = rawName || deriveApiName(normalizedUrl);
+            const apiKey = String(keyInput?.value || '').trim();
+            const defaultModel = String(defaultModelInput?.value || '').trim();
+            const editId = String(idEl?.value || '').trim();
+            const mergedModels = uniqueModels([
+                ...formFetchedModels,
+                ...(defaultModel ? [defaultModel] : []),
+            ]);
+
+            const saved = upsertCustomApi({
+                ...(editId ? { id: editId } : {}),
+                name,
+                baseUrl: normalizedUrl,
+                apiKey,
+                models: mergedModels,
+                defaultModel,
+            });
+            if (saved?.id) {
+                apiCardStatusMap.delete(saved.id);
+            }
+
+            closeApiForm();
+            syncSettingsToDom();
+        });
+    }
+
+    if (apiListEl) {
+        apiListEl.addEventListener('click', async (event) => {
+            const btn = event.target?.closest?.('button[data-action]');
+            if (!btn) return;
+            const action = btn.getAttribute('data-action');
+            const apiId = btn.getAttribute('data-api-id');
+            if (!apiId) return;
+
+            const api = getCustomApiById(apiId);
+            if (!api) return;
+
+            if (action === 'edit') {
+                openApiForm(api);
+                return;
+            }
+
+            if (action === 'delete') {
+                const editIdEl = document.getElementById('sd_api_edit_id');
+                if (editIdEl && editIdEl.value === apiId) {
+                    closeApiForm();
+                }
+                deleteCustomApi(apiId);
+                apiCardStatusMap.delete(apiId);
+                syncSettingsToDom();
+                return;
+            }
+
+            if (action === 'test') {
+                btn.disabled = true;
+                apiCardStatusMap.set(apiId, { state: 'info', text: '正在测试连接...' });
+                const statusEl = Array.from(apiListEl.querySelectorAll('[data-status-for]'))
+                    .find((node) => node.getAttribute('data-status-for') === apiId) || null;
+                setStatusBox(statusEl, 'info', '正在测试连接...');
+                try {
+                    const testModel = api.defaultModel || api.models?.[0] || '';
+                    const res = await testCustomApiConnection({
+                        baseUrl: api.baseUrl,
+                        apiKey: api.apiKey,
+                        model: testModel,
+                    });
+                    if (res.ok && Array.isArray(res.models) && res.models.length > 0 && (!api.models || api.models.length === 0)) {
+                        upsertCustomApi({ ...api, models: res.models });
+                    }
+                    apiCardStatusMap.set(apiId, {
+                        state: res.ok ? 'ok' : 'err',
+                        text: formatTestResult(res),
+                    });
+                } catch (err) {
+                    apiCardStatusMap.set(apiId, {
+                        state: 'err',
+                        text: `测试出错：${err?.message || err}`,
+                    });
+                } finally {
+                    btn.disabled = false;
+                    syncSettingsToDom();
+                }
+            }
+        });
+    }
+}
+
+/**
+ * Binds profile selector, model input/dropdown, model fetch, and connection test for all 3 assistants.
+ */
+function bindRoleSelectorEvents() {
+    for (const role of ROLE_CONFIGS) {
+        const profileEl = document.getElementById(role.profileSelectId);
+        const modelInputEl = document.getElementById(role.modelInputId);
+        const modelSelectEl = document.getElementById(role.modelSelectId);
+        const fetchBtn = document.getElementById(role.fetchBtnId);
+        const testBtn = document.getElementById(role.testBtnId);
+        const statusEl = document.getElementById(role.statusId);
+
+        if (profileEl) {
+            profileEl.addEventListener('change', () => {
+                const s = getSettings();
+                s[role.profileSettingKey] = profileEl.value || 'inherit';
+                saveSettings();
+                setStatusBox(statusEl, 'none', '');
+                syncRoleModelControls(role, getAvailableConnectionProfiles());
+            });
+        }
+
+        if (modelInputEl) {
+            const onModelChange = () => {
+                const s = getSettings();
+                const val = modelInputEl.value.trim();
+                s[role.modelSettingKey] = val;
+                saveSettings();
+                if (modelSelectEl && modelSelectEl.style.display !== 'none') {
+                    const hasOpt = Array.from(modelSelectEl.options).some((o) => o.value === val);
+                    modelSelectEl.value = hasOpt ? val : '';
+                }
+            };
+            modelInputEl.addEventListener('input', onModelChange);
+            modelInputEl.addEventListener('change', onModelChange);
+        }
+
+        if (modelSelectEl && modelInputEl) {
+            modelSelectEl.addEventListener('change', () => {
+                if (!modelSelectEl.value) return;
+                modelInputEl.value = modelSelectEl.value;
+                const s = getSettings();
+                s[role.modelSettingKey] = modelSelectEl.value;
+                saveSettings();
+            });
+        }
+
+        if (fetchBtn) {
+            fetchBtn.addEventListener('click', async () => {
+                const s = getSettings();
+                const choice = String(s[role.profileSettingKey] || '');
+                if (!choice.startsWith('custom:')) return;
+                const api = getCustomApiById(choice.slice('custom:'.length));
+                if (!api) {
+                    setStatusBox(statusEl, 'err', '找不到对应的自定义 API，请重新选择');
+                    return;
+                }
+
+                fetchBtn.disabled = true;
+                setStatusBox(statusEl, 'info', '正在拉取模型列表...');
+                try {
+                    const res = await fetchCustomApiModels({
+                        baseUrl: api.baseUrl,
+                        apiKey: api.apiKey,
+                    });
+                    if (res.ok && Array.isArray(res.models) && res.models.length > 0) {
+                        upsertCustomApi({
+                            ...api,
+                            models: res.models,
+                        });
+                        syncSettingsToDom();
+                        setStatusBox(statusEl, 'ok', `已拉取 ${res.models.length} 个模型，可在下方点选`);
+                    } else {
+                        setStatusBox(statusEl, 'err', res.error || '未获取到模型列表，可直接手动输入模型名');
+                    }
+                } catch (err) {
+                    setStatusBox(statusEl, 'err', `拉取失败：${err?.message || err}`);
+                } finally {
+                    fetchBtn.disabled = false;
+                }
+            });
+        }
+
+        if (testBtn) {
+            testBtn.addEventListener('click', async () => {
+                const s = getSettings();
+                const profileChoice = s[role.profileSettingKey] || 'inherit';
+                const modelOverride = String(s[role.modelSettingKey] || '').trim();
+
+                testBtn.disabled = true;
+                setStatusBox(statusEl, 'info', `正在测试${role.label}接口...`);
+                try {
+                    const res = await testRoleConnection({ profileChoice, modelOverride });
+                    setStatusBox(statusEl, res.ok ? 'ok' : 'err', formatTestResult(res));
+                } catch (err) {
+                    setStatusBox(statusEl, 'err', `测试出错：${err?.message || err}`);
+                } finally {
+                    testBtn.disabled = false;
+                }
+            });
+        }
+    }
+}
+
+/**
  * Binds all settings inputs and action buttons once after settings HTML is mounted.
  */
 function bindSettingsEvents() {
     if (typeof document === 'undefined') return;
+
+    bindCustomApiEvents();
+    bindRoleSelectorEvents();
 
     const bindCheckbox = (id, key) => {
         const el = document.getElementById(id);
@@ -244,7 +1021,6 @@ function bindSettingsEvents() {
 
     bindCheckbox('sd_enabled', 'enabled');
     bindCheckbox('sd_enable_role1', 'enableRole1Director');
-    bindValue('sd_director_profile', 'directorProfile');
     bindValue('sd_director_effort', 'directorThinkingEffort');
     bindValue('sd_posture', 'delegationPosture');
     bindCheckbox('sd_scan_wi', 'scanUntriggeredWorldInfo');
@@ -262,14 +1038,13 @@ function bindSettingsEvents() {
     bindCheckbox('sd_protect_wi_depth', 'protectWorldInfoDepth');
     bindCheckbox('sd_reuse_qvink', 'reuseQvinkSummaries');
     bindCheckbox('sd_enable_bookkeeper', 'enableAsyncBookkeeper');
-    bindValue('sd_bookkeeper_profile', 'bookkeeperProfile');
     bindValue('sd_bookkeeper_batch', 'bookkeeperBatchSize', toInt(1, 10, 4));
+    bindValue('sd_bookkeeper_effort', 'bookkeeperThinkingEffort');
 
     bindCheckbox('sd_enable_cadence', 'enableCadenceTelemetry');
     bindValue('sd_cadence_window', 'cadenceWindow', toInt(2, 10, 4));
 
     bindCheckbox('sd_enable_npc', 'enableNpcSandbox');
-    bindValue('sd_npc_profile', 'npcSandboxProfile');
     bindValue('sd_max_npc', 'maxNpcAgents', toInt(1, 3, 2));
     bindValue('sd_npc_effort', 'npcThinkingEffort');
     bindValue('sd_max_concurrency', 'maxConcurrency', toInt(1, 4, 2));
@@ -297,23 +1072,51 @@ function bindSettingsEvents() {
         backfillBtn.addEventListener('click', async () => {
             backfillBtn.disabled = true;
             if (cancelBackfillBtn) cancelBackfillBtn.style.display = 'inline-block';
-            if (progressEl) progressEl.textContent = '正在扫描历史楼层...';
+            if (progressEl) {
+                progressEl.className = 'sd-hint';
+                progressEl.textContent = '正在扫描需要整理的旧楼层...';
+            }
             try {
                 const res = await runManualBackfill((p) => {
                     if (!progressEl) return;
                     if (typeof p === 'string') {
                         progressEl.textContent = p;
                     } else if (p && typeof p === 'object') {
-                        const note = p.message || p.status || '';
-                        progressEl.textContent = `脱毒进度：${p.done ?? 0} / ${p.total ?? 0}${note ? ` (${note})` : ''}`;
+                        if (p.status === 'empty') {
+                            progressEl.textContent = '目前没有需要整理的旧楼层';
+                        } else if (p.status === 'rate_limited') {
+                            progressEl.className = 'sd-hint sd-text-err';
+                            progressEl.textContent = `接口限流，已暂停（已完成 ${p.done ?? 0} / ${p.total ?? 0}）`;
+                        } else {
+                            progressEl.textContent = `整理进度：${p.done ?? 0} / ${p.total ?? 0}`;
+                        }
                     }
                 });
                 if (progressEl) {
-                    const saved = res?.done ?? res?.summarized ?? res?.processed ?? 0;
-                    progressEl.textContent = `补全完成（新增 ${saved} 条事实摘要）`;
+                    const saved = res?.done ?? 0;
+                    const total = res?.total ?? 0;
+                    if (res?.aborted) {
+                        progressEl.className = 'sd-hint';
+                        progressEl.textContent = `已取消整理（已保存 ${saved} 条旧楼笔记）`;
+                    } else if (res?.rateLimited) {
+                        progressEl.className = 'sd-hint sd-text-err';
+                        progressEl.textContent = `接口请求太快触发限流，已暂停（已完成 ${saved} / ${total} 条，稍后再试）`;
+                    } else if (res?.error) {
+                        progressEl.className = 'sd-hint sd-text-err';
+                        progressEl.textContent = `整理失败：${res.error}${saved > 0 ? `（此前已保存 ${saved} 条）` : ''}`;
+                    } else if (total === 0) {
+                        progressEl.className = 'sd-hint';
+                        progressEl.textContent = '目前没有需要整理的旧楼层（最近保留楼层之外均已整理）';
+                    } else {
+                        progressEl.className = 'sd-hint sd-text-ok';
+                        progressEl.textContent = `整理完成，新增 ${saved} 条旧楼笔记`;
+                    }
                 }
             } catch (err) {
-                if (progressEl) progressEl.textContent = `补全中断：${err?.message || err}`;
+                if (progressEl) {
+                    progressEl.className = 'sd-hint sd-text-err';
+                    progressEl.textContent = `整理中断：${err?.message || err}`;
+                }
             } finally {
                 backfillBtn.disabled = false;
                 if (cancelBackfillBtn) cancelBackfillBtn.style.display = 'none';
@@ -325,7 +1128,10 @@ function bindSettingsEvents() {
     if (cancelBackfillBtn) {
         cancelBackfillBtn.addEventListener('click', () => {
             cancelBookkeeperRun('user_cancelled_backfill');
-            if (progressEl) progressEl.textContent = '已取消后台补全';
+            if (progressEl) {
+                progressEl.className = 'sd-hint';
+                progressEl.textContent = '正在取消整理...';
+            }
         });
     }
 
@@ -336,7 +1142,10 @@ function bindSettingsEvents() {
             store.detox_by_hash = {};
             saveChatStore();
             syncSettingsToDom();
-            if (progressEl) progressEl.textContent = '已清空当前聊天脱毒缓存';
+            if (progressEl) {
+                progressEl.className = 'sd-hint';
+                progressEl.textContent = '已清空当前聊天的旧楼整理缓存（原聊天记录不受影响）';
+            }
         });
     }
 
@@ -392,7 +1201,7 @@ export function showLiveStatusBanner(text, onStop = null) {
         banner.innerHTML = `
             <span class="sd-live-dot"></span>
             <span class="sd-live-text"></span>
-            <button type="button" class="sd-live-stop menu_button">跳过/停止</button>
+            <button type="button" class="sd-live-stop menu_button">跳过</button>
         `;
         const stopBtn = banner.querySelector('.sd-live-stop');
         stopBtn?.addEventListener('click', () => {
@@ -433,8 +1242,8 @@ export function hideLiveStatusBanner() {
 }
 
 /**
- * Optional "Director Pause / Review Before Write" popup.
- * Returns edited brief string if confirmed, or `''` if skipped/cancelled.
+ * Optional "Review Before Write" popup.
+ * Returns edited suggestion string if confirmed, or `''` if skipped/cancelled.
  *
  * @param {string} briefText
  * @param {object} trace
@@ -451,21 +1260,27 @@ export async function showReviewPopup(briefText, trace) {
 
     const metaLines = [];
     if (trace?.detox?.active) {
-        metaLines.push(`脱毒替换 ${trace.detox.swappedCount + trace.detox.reusedQvinkCount} 楼（待补 ${trace.detox.missCount}）`);
+        const swapped = (trace.detox.swappedCount || 0) + (trace.detox.reusedQvinkCount || 0);
+        const missPart = trace.detox.missCount > 0 ? `（另有 ${trace.detox.missCount} 楼待整理）` : '';
+        metaLines.push(`旧楼精简：已替换 ${swapped} 楼${missPart}`);
     }
     if (trace?.director?.plan?.action) {
-        metaLines.push(`幕后决策: ${trace.director.plan.action}`);
+        metaLines.push(
+            trace.director.plan.action === 'write_now'
+                ? '剧情策划：直接开写'
+                : '剧情策划：已整理剧情建议',
+        );
     }
     if (trace?.npc?.impulses?.length) {
-        metaLines.push(`盲演NPC: ${trace.npc.impulses.map((x) => x.name).join('、')}`);
+        metaLines.push(`配角反应：${trace.npc.impulses.map((x) => x.name).join('、')}`);
     }
 
     wrapper.innerHTML = `
         <div class="sd-review-header">
-            <strong>Story Director · 开写前审核</strong>
-            <div class="sd-review-meta">${escapeHtml(metaLines.join(' · ') || '幕后简报已就绪')}</div>
+            <strong>${escapeHtml(EXT_DISPLAY_NAME)} · 开写前审核</strong>
+            <div class="sd-review-meta">${escapeHtml(metaLines.join(' · ') || '剧情建议已准备好')}</div>
         </div>
-        <p class="sd-review-hint">可直接删改以下将注入前台主笔的幕后参考；点“取消”将跳过注入直接原样开写。</p>
+        <p class="sd-review-hint">你可以直接修改下面这段给正文模型的参考建议；点“跳过建议直接写”会不附带建议，直接让 AI 回复。</p>
         <textarea class="sd-review-textarea text_pole" rows="12"></textarea>
     `;
 
@@ -475,7 +1290,7 @@ export async function showReviewPopup(briefText, trace) {
     const confirmType = ctx.POPUP_TYPE?.CONFIRM ?? 2;
     const result = await ctx.callGenericPopup(wrapper, confirmType, '', {
         okButton: '采用并开写',
-        cancelButton: '跳过简报直接写',
+        cancelButton: '跳过建议直接写',
         wide: true,
         large: true,
     });
@@ -509,54 +1324,86 @@ export function renderTraceCardOnMessage(mesId, trace) {
         mesTextEl.insertAdjacentElement('afterend', card);
     }
 
+    const hasDirectorError = Boolean(trace.director?.error || trace.director?.refused);
+    card.className = hasDirectorError ? 'sd-trace-card sd-trace-card-error' : 'sd-trace-card';
+
     const summaryChips = [];
-    if (trace.director?.plan?.action) {
-        summaryChips.push(`幕后:${trace.director.plan.action}`);
+    if (trace.director?.refused) {
+        summaryChips.push('剧情策划被拒答');
+    } else if (trace.director?.error) {
+        summaryChips.push('剧情策划失败');
+    } else if (trace.director?.plan?.action) {
+        summaryChips.push(
+            trace.director.plan.action === 'write_now' ? '策划：直接开写' : '策划：已给建议',
+        );
     } else if (trace.director?.skipped) {
-        summaryChips.push(`幕后:跳过(${trace.director.reason || ''})`);
+        summaryChips.push(`策划：${formatSkipReason(trace.director.reason)}`);
     }
+
     if (trace.detox?.active) {
-        summaryChips.push(`脱毒:${trace.detox.swappedCount + trace.detox.reusedQvinkCount}楼`);
+        summaryChips.push(`旧楼精简：${(trace.detox.swappedCount || 0) + (trace.detox.reusedQvinkCount || 0)}楼`);
     }
     if (trace.cadence?.positiveDirectives?.length) {
-        summaryChips.push(`节奏:${trace.cadence.positiveDirectives.length}项`);
+        summaryChips.push(`换节奏：${trace.cadence.positiveDirectives.length}条`);
     }
     if (trace.npc?.impulses?.length) {
-        summaryChips.push(`盲演:${trace.npc.impulses.map((x) => x.name).join('/')}`);
+        summaryChips.push(`配角：${trace.npc.impulses.map((x) => x.name).join('/')}`);
+    } else if (trace.npc?.droppedCount > 0) {
+        summaryChips.push(`配角：${trace.npc.droppedCount}位未生效`);
     }
     if (trace.onstageOverride?.model || trace.onstageOverride?.reasoningEffort) {
-        summaryChips.push(`前台微调:${trace.onstageOverride.model || '同模型'}/${trace.onstageOverride.reasoningEffort || '默认'}`);
+        const modelLabel = trace.onstageOverride.model || '原模型';
+        const effortLabel = trace.onstageOverride.reasoningEffort
+            ? `/${formatEffortLabel(trace.onstageOverride.reasoningEffort)}`
+            : '';
+        summaryChips.push(`正文微调：${modelLabel}${effortLabel}`);
     }
 
     const bodyParts = [];
+
+    if (hasDirectorError) {
+        const reasonText = formatDirectorError(trace.director.error, Boolean(trace.director.refused));
+        bodyParts.push(
+            `<div class="sd-trace-row sd-trace-error"><strong>剧情策划未生效：</strong>${escapeHtml(reasonText)}<div class="sd-trace-muted">本轮正文已照常生成，可打开插件设置点“测试”检查接口或更换模型。</div></div>`,
+        );
+    }
+
     if (trace.cadence?.summaryLine) {
-        bodyParts.push(`<div class="sd-trace-row"><strong>节奏遥测：</strong>${escapeHtml(trace.cadence.summaryLine)}</div>`);
+        bodyParts.push(`<div class="sd-trace-row"><strong>节奏检查：</strong>${escapeHtml(trace.cadence.summaryLine)}</div>`);
     }
     if (trace.cadence?.positiveDirectives?.length) {
         bodyParts.push(
-            `<div class="sd-trace-row"><strong>正向结构指令：</strong><ul>${trace.cadence.positiveDirectives.map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul></div>`,
+            `<div class="sd-trace-row"><strong>换节奏提示：</strong><ul>${trace.cadence.positiveDirectives.map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul></div>`,
         );
     }
     if (trace.director?.plan?.reason) {
-        bodyParts.push(`<div class="sd-trace-row"><strong>幕后判定：</strong>${escapeHtml(trace.director.plan.reason)}</div>`);
+        bodyParts.push(`<div class="sd-trace-row"><strong>策划说明：</strong>${escapeHtml(trace.director.plan.reason)}</div>`);
+    }
+    if (trace.director?.plan?.canon_and_lore_facts?.length) {
+        bodyParts.push(
+            `<div class="sd-trace-row"><strong>核对到的设定与后果：</strong><ul>${trace.director.plan.canon_and_lore_facts.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>`,
+        );
     }
     if (trace.director?.plan?.conflict_hard_bone) {
-        bodyParts.push(`<div class="sd-trace-row"><strong>冲突硬骨头：</strong>${escapeHtml(trace.director.plan.conflict_hard_bone)}</div>`);
+        bodyParts.push(`<div class="sd-trace-row"><strong>保持的冲突张力：</strong>${escapeHtml(trace.director.plan.conflict_hard_bone)}</div>`);
     }
     if (trace.npc?.impulses?.length) {
         const npcHtml = trace.npc.impulses.map((imp) => (
             `<li><strong>${escapeHtml(imp.name)}</strong>：${escapeHtml(imp.gut_reaction)}`
             + (imp.blunt_line_or_action ? ` ｜ <em>${escapeHtml(imp.blunt_line_or_action)}</em>` : '')
-            + `</li>`
+            + '</li>'
         )).join('');
-        bodyParts.push(`<div class="sd-trace-row"><strong>盲演原始冲动：</strong><ul>${npcHtml}</ul></div>`);
+        bodyParts.push(`<div class="sd-trace-row"><strong>配角独立反应：</strong><ul>${npcHtml}</ul></div>`);
+    }
+    if (trace.npc?.droppedCount > 0) {
+        bodyParts.push(`<div class="sd-trace-row sd-trace-warn">有 ${trace.npc.droppedCount} 位配角的模拟失败或被拒答，已自动忽略。</div>`);
     }
     if (trace.briefChars > 0) {
-        bodyParts.push(`<div class="sd-trace-row sd-trace-muted">注入幕后简报 ${trace.briefChars} 字（depth=1, role=USER, 用后即焚）</div>`);
+        bodyParts.push(`<div class="sd-trace-row sd-trace-muted">已向本轮正文附带 ${trace.briefChars} 字临时参考（发完即清，不修改聊天记录）</div>`);
     }
 
     card.innerHTML = `
-        <summary>Story Director · ${escapeHtml(summaryChips.join(' · ') || EXT_KEY)}</summary>
-        <div class="sd-trace-body">${bodyParts.join('') || '<div class="sd-trace-muted">本轮无额外注入</div>'}</div>
+        <summary>${escapeHtml(EXT_DISPLAY_NAME)} · ${escapeHtml(summaryChips.join(' · ') || '已运行')}</summary>
+        <div class="sd-trace-body">${bodyParts.join('') || '<div class="sd-trace-muted">本轮正常回复，未附加额外提示</div>'}</div>
     `;
 }

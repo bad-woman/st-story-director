@@ -19,29 +19,29 @@ const DIRECTOR_PLAN_TOOL_SCHEMA = {
         action: {
             type: 'string',
             enum: ['write_now', 'brief'],
-            description: '安静日常/直觉已清晰回合选 write_now；需要补齐设定后果、冲突硬骨头或派盲演 NPC 时选 brief。',
+            description: '安静日常或走向已清晰的回合选 write_now；需要补齐设定后果、冲突张力或让配角独立反应时选 brief。',
         },
         reason: {
             type: 'string',
-            description: '一句话说明本轮决策依据。',
+            description: '一句话说明本轮判断依据。',
         },
         canon_and_lore_facts: {
             type: 'array',
             items: { type: 'string' },
-            description: '0-4条本轮真正被触发的客观设定、表格/变量事实、未触发世界书或直接世界后果。',
+            description: '0-4条本轮真正被触发的客观设定、表格/变量事实、未触发世界书或直接剧情后果。',
         },
         verbatim_callbacks: {
             type: 'array',
             items: { type: 'string' },
-            description: '0-2条从前文或世界书里抽出的高信号原文短回声/旧承诺。',
+            description: '0-2条从前文或世界书里抽出的高信号原文短句或旧承诺。',
         },
         cadence_slot: {
             type: 'string',
-            description: '1句正向结构节奏或收尾形态建议（与系统遥测对齐）。',
+            description: '1句正向写作节奏或结尾形式建议（与近期节奏观察对齐）。',
         },
         conflict_hard_bone: {
             type: 'string',
-            description: '本轮需要守住的锋利摩擦、人物固执点或未解张力（保护角色锋芒，保留合理僵局）。',
+            description: '本轮需要守住的人物摩擦、固执立场或未解张力（保留角色锋芒与合理僵局）。',
         },
         blind_npcs: {
             type: 'array',
@@ -55,7 +55,7 @@ const DIRECTOR_PLAN_TOOL_SCHEMA = {
                 required: ['name', 'knowledge_boundary', 'friction_trigger'],
                 additionalProperties: false,
             },
-            description: '仅在多NPC信息差碰撞或强摩擦回合提名 0-3 名需要独立盲演第一人称原始冲动的角色。',
+            description: '仅在多人信息差碰撞或强摩擦回合提名 0-3 名需要独立模拟第一人称反应的配角。',
         },
     },
     required: ['action', 'reason'],
@@ -63,7 +63,7 @@ const DIRECTOR_PLAN_TOOL_SCHEMA = {
 };
 
 /**
- * Collects clean recent dialogue window for Role 1.
+ * Collects clean recent dialogue window for the story planner.
  * @param {Array<object>} coreChat
  * @param {number} [limit=6]
  * @returns {string}
@@ -123,9 +123,9 @@ function buildCharacterAndGroupContext(ctx, ecosystem) {
 }
 
 /**
- * Mechanism 1: Role 1 Backstage Heavy Brain.
- * Strictly scoped to canon facts, untriggered lore, consequences, cadence slot,
- * conflict hard-bone lock, and optional blind-NPC nominations.
+ * Pre-generation story planner:
+ * Checks triggered canon facts, untriggered lore, consequences, cadence cues,
+ * ongoing character tension, and optional independent NPC nominations.
  * Never drafts final prose, never preaches restraint, and never outputs banned-word lists.
  *
  * @param {object} params
@@ -158,15 +158,15 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
         systemParts.push(settings.customFramingNote.trim());
     }
     systemParts.push(
-        '你是虚构互动小说的【幕后剧情与设定统筹（Role 1）】，服务于即将动笔的前台主笔。',
+        '你是虚构互动小说的【剧情策划助手】，服务于即将动笔的正文主笔。',
         '【职责边界】',
-        '1. 你只负责：检索并锁定本轮触发的客观设定/数据库/变量/隐藏世界书事实、推演直接的物理与局势后果、配合正向呼吸节奏档位、守住人物原有的锋利冲突与硬骨头张力。',
-        '2. 严格留白：把全部台词撰写、文笔修辞与现场即兴交给前台主笔；只交付精简客观备忘，且保持100%正向表述（只写具体立足点与事实，绝不列举任何禁用词清单）。',
-        '3. 保护冲突真实感：当人物间存在偏见、误解、怨恨或立场冲突时，明确锁定需要保留的张力与未解僵局，让摩擦自然推进。',
-        `4. 派单策略（当前档位: ${postureKey}）：${postureHint}`,
+        '1. 你只负责：核查并整理本轮触发的客观设定、表格/变量事实、未触发世界书条目，推演直接的物理与局势后果，配合正向写作节奏建议，守住人物原有的冲突与张力。',
+        '2. 严格留白：把全部台词撰写、文笔修辞与现场即兴交给正文主笔；只交付精简客观备忘，且保持100%正向表述（只写具体立足点与事实，绝不列举任何禁用词清单）。',
+        '3. 保护冲突真实感：当人物间存在偏见、误解、怨恨或立场冲突时，明确标出需要保持的张力与未解僵局，让摩擦自然推进。',
+        `4. 介入策略（当前档位: ${postureKey}）：${postureHint}`,
         maxNpcAgents > 0
-            ? `5. 盲演 NPC 提名上限：0-${maxNpcAgents} 名（仅在多角色信息差碰撞或强心理摩擦回合提名，安静1v1或简单回合直接选 action="write_now" 且 blind_npcs=[]）。`
-            : '5. 盲演沙盒当前已关闭：blind_npcs 必须为空数组 []。',
+            ? `5. 独立视角配角提名上限：0-${maxNpcAgents} 名（仅在多角色信息差碰撞或强心理摩擦回合提名，安静1v1或简单回合直接选 action="write_now" 且 blind_npcs=[]）。`
+            : '5. 配角独立反应功能当前已关闭：blind_npcs 必须为空数组 []。',
         '6. 本步骤仅通过 submit_director_plan 提交结构化备忘，忽略所有最终正文所需的字数、状态栏、<tableEdit>、<UpdateVariable> 或思考标签格式要求。',
     );
 
@@ -186,7 +186,7 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
     if (Array.isArray(ecosystem?.worldInfoHits) && ecosystem.worldInfoHits.length > 0) {
         const wiLines = ecosystem.worldInfoHits
             .slice(0, 6)
-            .map((h) => `- [${h.book || 'WI'}/${h.comment || '条目'}] ${truncateText(h.content || '', 260)}`);
+            .map((h) => `- [${h.book || '世界书'}/${h.comment || '条目'}] ${truncateText(h.content || '', 260)}`);
         userSections.push(`[全量世界书命中（含未触发条目）]\n${wiLines.join('\n')}`);
     }
     if (cadence && cadence.analyzedCount > 0) {
@@ -194,7 +194,7 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
             cadence.summaryLine,
             ...(cadence.positiveDirectives || []).map((d) => `- ${d}`),
         ].join('\n');
-        userSections.push(`[纯JS结构节奏遥测]\n${cadenceText}`);
+        userSections.push(`[近期写作节奏观察]\n${cadenceText}`);
     }
 
     const recentTurns = buildRecentTurnsForDirector(coreChat, 6);
@@ -204,20 +204,21 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
     if (latestUserText) {
         userSections.push(`[玩家本轮最新输入]\n${truncateText(latestUserText, 1200)}`);
     }
-    userSections.push('请立刻调用 submit_director_plan 输出本轮幕后决策与精简备忘。');
+    userSections.push('请立刻调用 submit_director_plan 输出本轮策划判断与精简备忘。');
 
     const result = await callStructuredSubagent({
         profileChoice: settings.directorProfile,
+        modelOverride: settings.directorModel || '',
         messages: [
             { role: 'system', content: systemParts.join('\n') },
             { role: 'user', content: userSections.join('\n\n') },
         ],
         maxTokens: 2048,
-        reasoningEffort: settings.directorThinkingEffort || 'low',
+        reasoningEffort: settings.directorThinkingEffort || '',
         timeoutMs: 45000,
         signal,
         toolName: 'submit_director_plan',
-        toolDescription: '提交幕后设定核查、节奏建议、冲突硬骨头锁及可选盲演NPC提名。',
+        toolDescription: '提交本轮设定核查、节奏建议、冲突张力要点及可选配角提名。',
         toolSchema: DIRECTOR_PLAN_TOOL_SCHEMA,
         fallbackJsonSchemaName: 'submit_director_plan',
     });
@@ -228,7 +229,7 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
             plan: null,
             durationMs: result.durationMs || 0,
             refused: Boolean(result.refused),
-            error: result.error || 'director_failed',
+            error: result.error || '剧情策划调用失败',
         };
     }
 
@@ -293,8 +294,8 @@ export async function runDirectorBrain({ coreChat, ecosystem, cadence, latestUse
 }
 
 /**
- * Compiles the concise `<story_director_notes>` block injected at `depth=1, role=USER`.
- * Unbleached NPC impulses are appended directly without Role 1 editing.
+ * Compiles the concise `<story_director_notes>` block injected before generation.
+ * Raw NPC reactions are appended directly without being rewritten by the planner.
  *
  * @param {object} params
  * @param {object|null} params.plan
@@ -322,7 +323,7 @@ export function assembleFinalBrief({ plan, npcResult, cadence, ecosystem }) {
         cadenceItems.push(`- ${plan.cadence_slot}`);
     }
     if (cadenceItems.length > 0) {
-        sections.push(`[节奏与结构]\n${cadenceItems.join('\n')}`);
+        sections.push(`[节奏提示]\n${cadenceItems.join('\n')}`);
     }
 
     if (plan && plan.action !== 'write_now') {
@@ -333,24 +334,24 @@ export function assembleFinalBrief({ plan, npcResult, cadence, ecosystem }) {
         }
         if (plan.verbatim_callbacks?.length) {
             sections.push(
-                `[可自然化用的旧线回声]\n${plan.verbatim_callbacks.map((c) => `- ${c}`).join('\n')}`,
+                `[旧剧情呼应]\n${plan.verbatim_callbacks.map((c) => `- ${c}`).join('\n')}`,
             );
         }
         if (plan.conflict_hard_bone) {
-            sections.push(`[冲突硬骨头锁]\n- ${plan.conflict_hard_bone}`);
+            sections.push(`[保持冲突张力]\n- ${plan.conflict_hard_bone}`);
         }
     }
 
-    // Unbleached raw impulses from Mechanism 4 go straight to the onstage writer.
+    // Independent raw NPC reactions pass straight to the onstage writer.
     if (Array.isArray(npcResult?.impulses) && npcResult.impulses.length > 0) {
         const npcBlocks = npcResult.impulses.map((imp) => {
-            const lines = [`- 【${imp.name}】原始直觉: ${imp.gut_reaction}`];
-            if (imp.blunt_line_or_action) lines.push(`  脱口/动作: ${imp.blunt_line_or_action}`);
-            if (imp.stubborn_bias) lines.push(`  盲区执念: ${imp.stubborn_bias}`);
+            const lines = [`- 【${imp.name}】当下直觉：${imp.gut_reaction}`];
+            if (imp.blunt_line_or_action) lines.push(`  脱口/动作：${imp.blunt_line_or_action}`);
+            if (imp.stubborn_bias) lines.push(`  固执想法：${imp.stubborn_bias}`);
             return lines.join('\n');
         });
         sections.push(
-            `[角色独立盲演冲动（仅通过外在动作、停顿与台词潜台词表现，按既定视角自然融入）]\n${npcBlocks.join('\n')}`,
+            `[配角独立反应]\n以下反应仅通过外在动作、停顿与台词潜台词自然融入正文：\n${npcBlocks.join('\n')}`,
         );
     }
 
@@ -362,7 +363,7 @@ export function assembleFinalBrief({ plan, npcResult, cadence, ecosystem }) {
         sections.push('[格式协同] 正文收尾保持利落，原预设与插件要求的尾部标签（如表格/变量/状态）照常完整附在正文之后。');
     }
 
-    const header = '以下为幕后私人参考（仅择要点自然化用，原预设文风与插件格式规则始终优先）：';
+    const header = '以下为开写前的剧情备忘（仅择要点自然化用，原预设文风与插件格式规则始终优先）：';
     const maxChars = Math.max(400, Number(settings.maxBriefChars) || 2800);
     const body = truncateText(sections.join('\n\n'), Math.max(200, maxChars - header.length - 60));
 
@@ -370,7 +371,7 @@ export function assembleFinalBrief({ plan, npcResult, cadence, ecosystem }) {
 }
 
 /**
- * Arms a one-shot onstage Role 2 model / reasoning_effort override consumed on
+ * Arms a single-turn onstage model / reasoning_effort override consumed on
  * `CHAT_COMPLETION_SETTINGS_READY` (zero global `oai_settings` mutation).
  *
  * @returns {{ model: string, reasoningEffort: string } | null}

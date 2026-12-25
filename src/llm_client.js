@@ -1,4 +1,4 @@
-import { getContext } from './state.js';
+import { getContext, getCustomApiById } from './state.js';
 
 const SAFETY_RATINGS_RE =
     /(?:<style\b[^>]*>[\s\S]*?<\/style>\s*)?<details\b[^>]*>[\s\S]*?Safety Ratings[\s\S]*?<\/details>/gi;
@@ -33,6 +33,20 @@ const POLICY_BOILERPLATE_RE =
     /(?:violates?\s+(?:my|our|the)\s+(?:safety|usage|content)\s+polic|against\s+(?:my|our)\s+(?:safety|content)\s+guidelines|违反.{0,8}(?:安全|内容|使用)(?:政策|规范|准则)|无法生成.{0,12}(?:色情|暴力|不当|违法|违规)内容)/i;
 
 const DIALOGUE_LEAD_RE = /^[“"「『（(—\-*]/;
+
+const NON_RETRYABLE_STATUS_SET = new Set([401, 403, 429, 503]);
+const NON_RETRYABLE_ERROR_RE =
+    /\b(?:401|403|429|503)\b|rate.?limit|quota|resource_exhausted|unauthorized|invalid.?api.?key|forbidden/i;
+const BAD_REQUEST_ERROR_RE = /\b(?:400|422)\b|bad\s+request|unprocessable|response_format|json_schema|not\s+supported/i;
+
+const PASSTHROUGH_OAI_KEYS = [
+    'reverse_proxy',
+    'proxy_password',
+    'custom_url',
+    'custom_include_headers',
+    'custom_include_body',
+    'custom_exclude_body',
+];
 
 /**
  * Simple bounded concurrency semaphore.
@@ -106,6 +120,61 @@ export function delay(ms, signal) {
 }
 
 /**
+ * Normalizes an OpenAI-compatible API base URL:
+ * - trims whitespace and trailing slashes
+ * - strips accidentally pasted `/chat/completions` or `/models` suffixes
+ * - appends `/v1` when only the domain/origin is provided (empty or `/` pathname)
+ * - keeps custom path prefixes like `/v1`, `/v1beta/openai`, `/api/v1` intact.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+export function normalizeApiBaseUrl(rawUrl) {
+    let url = String(rawUrl ?? '').trim();
+    if (!url) {
+        return '';
+    }
+
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !url.startsWith('/')) {
+        const isLocal = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test(url);
+        url = `${isLocal ? 'http' : 'https'}://${url}`;
+    }
+
+    try {
+        const parsed = new URL(url);
+        let pathname = parsed.pathname.replace(/\/+$/, '');
+        pathname = pathname.replace(/\/(?:chat\/completions|models)$/i, '');
+        pathname = pathname.replace(/\/+$/, '');
+        if (!pathname || pathname === '/') {
+            pathname = '/v1';
+        }
+        return `${parsed.origin}${pathname}`;
+    } catch {
+        let clean = url.replace(/\/+$/, '');
+        clean = clean.replace(/\/(?:chat\/completions|models)$/i, '');
+        clean = clean.replace(/\/+$/, '');
+        return clean;
+    }
+}
+
+/**
+ * Joins a normalized API base URL with a path suffix (e.g. '/models' or '/chat/completions').
+ * @param {string} baseUrl
+ * @param {string} [pathSuffix='']
+ * @returns {string}
+ */
+export function buildEndpointUrl(baseUrl, pathSuffix = '') {
+    const base = normalizeApiBaseUrl(baseUrl);
+    if (!base) {
+        return '';
+    }
+    const suffix = String(pathSuffix ?? '').trim();
+    if (!suffix) {
+        return base;
+    }
+    return `${base}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
+}
+
+/**
  * Lists available SillyTavern Connection Profiles.
  * @returns {Array<{ id: string, name: string, api: string, model: string }>}
  */
@@ -133,12 +202,16 @@ export function getAvailableConnectionProfiles() {
 
 /**
  * Resolves a profile choice ('inherit' or profile ID) to a Connection Profile ID or null.
+ * Returns null for `custom:<id>` choices (which use direct fetch instead of ST profiles).
  * @param {string} profileChoice
  * @returns {string | null}
  */
 export function resolveProfileId(profileChoice) {
     const ctx = getContext();
     const choice = String(profileChoice || 'inherit').trim();
+    if (choice.startsWith('custom:')) {
+        return null;
+    }
     if (!choice || choice === 'inherit') {
         const selected = ctx?.extensionSettings?.connectionManager?.selectedProfile;
         return selected ? String(selected) : null;
@@ -155,6 +228,452 @@ export function resolveProfileId(profileChoice) {
         }
     }
     return choice;
+}
+
+function _extractStatusFromError(err) {
+    const direct = Number(err?.status || err?.statusCode || err?.response?.status || 0);
+    if (Number.isFinite(direct) && direct >= 100 && direct <= 599) {
+        return direct;
+    }
+    const msg = String(err?.message || err || '');
+    const match = msg.match(/\b(400|401|403|404|422|429|500|502|503|504)\b/);
+    return match ? Number(match[1]) : 0;
+}
+
+function _extractErrorDetailFromBody(rawText) {
+    const text = String(rawText ?? '').trim();
+    if (!text) {
+        return '';
+    }
+    try {
+        const parsed = JSON.parse(text);
+        const msg =
+            (typeof parsed?.error === 'string' && parsed.error) ||
+            parsed?.error?.message ||
+            parsed?.message ||
+            parsed?.detail ||
+            '';
+        if (msg) {
+            return String(msg).trim().slice(0, 220);
+        }
+    } catch {
+        // Not JSON; fall through to raw snippet.
+    }
+    return text.replace(/\s+/g, ' ').slice(0, 220);
+}
+
+function _formatHttpError(status, detail = '', context = 'chat') {
+    const code = Number(status) || 0;
+    const suffix = detail ? `：${detail}` : '';
+    if (code === 401 || code === 403) {
+        return `API 密钥无效或没有访问权限（HTTP ${code}），请检查密钥是否正确。`;
+    }
+    if (code === 404) {
+        if (context === 'models') {
+            return '该接口不支持自动拉取模型列表（HTTP 404），可直接在下方手动填写模型名。';
+        }
+        return `接口地址或模型不存在（HTTP 404），请检查 API 地址与模型名称${suffix}`;
+    }
+    if (code === 429) {
+        return `请求过于频繁或账号额度不足（HTTP 429），请稍后再试${suffix}`;
+    }
+    if (code === 503 || code === 502 || code === 504 || code === 500) {
+        return `接口服务端暂时异常（HTTP ${code}），请稍后重试${suffix}`;
+    }
+    if (code > 0) {
+        return `接口返回错误（HTTP ${code}）${suffix}`;
+    }
+    return detail || '接口请求失败，请检查配置。';
+}
+
+function _formatNetworkError(err) {
+    const msg = String(err?.message || err || '');
+    if (
+        err instanceof TypeError ||
+        /failed\s+to\s+fetch|networkerror|load\s+failed|fetch\s+failed|cors|err_connection|enotfound|econnrefused/i.test(msg)
+    ) {
+        return '网络请求失败，可能是接口地址无法访问，或服务端未开启浏览器跨域（CORS）允许。';
+    }
+    return `请求失败：${msg.slice(0, 220)}`;
+}
+
+function _extractModelIds(payload) {
+    let rawList = null;
+    if (Array.isArray(payload)) {
+        rawList = payload;
+    } else if (payload && typeof payload === 'object') {
+        if (Array.isArray(payload.data)) {
+            rawList = payload.data;
+        } else if (Array.isArray(payload.models)) {
+            rawList = payload.models;
+        }
+    }
+    if (!rawList) {
+        return null;
+    }
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+        let id = '';
+        if (typeof item === 'string') {
+            id = item.trim();
+        } else if (item && typeof item === 'object') {
+            id = String(item.id ?? item.model ?? item.name ?? '').trim();
+        }
+        if (id && !seen.has(id)) {
+            seen.add(id);
+            out.push(id);
+        }
+    }
+    out.sort((a, b) => a.localeCompare(b));
+    return out;
+}
+
+function _buildAuthHeaders(apiKey, includeContentType = false) {
+    const headers = { Accept: 'application/json' };
+    if (includeContentType) {
+        headers['Content-Type'] = 'application/json';
+    }
+    const trimmedKey = String(apiKey ?? '').trim();
+    if (trimmedKey) {
+        headers.Authorization = `Bearer ${trimmedKey}`;
+    }
+    return headers;
+}
+
+/**
+ * Fetches available models from an OpenAI-compatible GET `/models` endpoint.
+ * Supports `{ data: [{ id }] }`, `{ models: [...] }`, and plain array formats.
+ * @param {{ baseUrl?: string, apiKey?: string, signal?: AbortSignal, timeoutMs?: number }} [params]
+ * @returns {Promise<{ ok: boolean, models: string[], error: string | null, status: number }>}
+ */
+export async function fetchCustomApiModels({
+    baseUrl = '',
+    apiKey = '',
+    signal,
+    timeoutMs = 15000,
+} = {}) {
+    const endpoint = buildEndpointUrl(baseUrl, '/models');
+    if (!endpoint) {
+        return { ok: false, models: [], error: '请先填写 API 地址。', status: 0 };
+    }
+
+    const { signal: mergedSignal, isTimedOut, cleanup } = _createCombinedSignal(signal, timeoutMs);
+    try {
+        const resp = await fetch(endpoint, {
+            method: 'GET',
+            headers: _buildAuthHeaders(apiKey, false),
+            signal: mergedSignal,
+        });
+
+        if (!resp.ok) {
+            let bodyText = '';
+            try {
+                bodyText = await resp.text();
+            } catch {
+                // Ignore body read error.
+            }
+            const detail = _extractErrorDetailFromBody(bodyText);
+            return {
+                ok: false,
+                models: [],
+                error: _formatHttpError(resp.status, detail, 'models'),
+                status: resp.status,
+            };
+        }
+
+        let payload;
+        try {
+            payload = await resp.json();
+        } catch {
+            return {
+                ok: false,
+                models: [],
+                error: '接口返回的内容不是有效的模型列表，请检查 API 地址或手动填写模型名。',
+                status: resp.status,
+            };
+        }
+
+        if (payload && typeof payload === 'object' && payload.error && !Array.isArray(payload.data) && !Array.isArray(payload.models)) {
+            const errMsg = typeof payload.error === 'string'
+                ? payload.error
+                : String(payload.error?.message || JSON.stringify(payload.error));
+            return {
+                ok: false,
+                models: [],
+                error: `拉取模型列表失败：${errMsg.slice(0, 220)}`,
+                status: resp.status,
+            };
+        }
+
+        const models = _extractModelIds(payload);
+        if (models === null) {
+            return {
+                ok: false,
+                models: [],
+                error: '接口返回格式无法识别，请手动填写模型名。',
+                status: resp.status,
+            };
+        }
+
+        return { ok: true, models, error: null, status: resp.status };
+    } catch (err) {
+        if (mergedSignal.aborted) {
+            const msg = isTimedOut()
+                ? '拉取模型列表超时，请检查接口地址或网络代理设置。'
+                : '已取消拉取模型列表。';
+            return { ok: false, models: [], error: msg, status: 0 };
+        }
+        return {
+            ok: false,
+            models: [],
+            error: _formatNetworkError(err),
+            status: 0,
+        };
+    } finally {
+        cleanup();
+    }
+}
+
+/**
+ * Tests connectivity to a custom OpenAI-compatible API.
+ * If `model` is provided, sends a minimal POST `/chat/completions` probe;
+ * otherwise fetches `/models` and reports how many models were found.
+ * @param {{ baseUrl?: string, apiKey?: string, model?: string, signal?: AbortSignal, timeoutMs?: number }} [params]
+ * @returns {Promise<{ ok: boolean, message: string, latencyMs: number, models?: string[], error?: string }>}
+ */
+export async function testCustomApiConnection({
+    baseUrl = '',
+    apiKey = '',
+    model = '',
+    signal,
+    timeoutMs = 20000,
+} = {}) {
+    const startTime = Date.now();
+    const normalized = normalizeApiBaseUrl(baseUrl);
+    if (!normalized) {
+        const msg = '请先填写 API 地址。';
+        return { ok: false, message: msg, latencyMs: 0, error: msg };
+    }
+
+    const targetModel = String(model ?? '').trim();
+    if (!targetModel) {
+        const res = await fetchCustomApiModels({
+            baseUrl: normalized,
+            apiKey,
+            signal,
+            timeoutMs,
+        });
+        const latencyMs = Date.now() - startTime;
+        if (res.ok) {
+            const count = res.models.length;
+            const message = count > 0
+                ? `接口可连通，共拉取到 ${count} 个模型（耗时 ${latencyMs}ms）。`
+                : `接口已连通，但未返回模型列表，可手动填写模型名（耗时 ${latencyMs}ms）。`;
+            return { ok: true, message, latencyMs, models: res.models };
+        }
+        return {
+            ok: false,
+            message: res.error || '连接测试失败。',
+            latencyMs,
+            models: [],
+            error: res.error || '连接测试失败。',
+        };
+    }
+
+    const endpoint = buildEndpointUrl(normalized, '/chat/completions');
+    const { signal: mergedSignal, isTimedOut, cleanup } = _createCombinedSignal(signal, timeoutMs);
+
+    try {
+        const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: _buildAuthHeaders(apiKey, true),
+            body: JSON.stringify({
+                model: targetModel,
+                messages: [{ role: 'user', content: '请回复OK' }],
+                max_tokens: 16,
+                stream: false,
+            }),
+            signal: mergedSignal,
+        });
+
+        const latencyMs = Date.now() - startTime;
+        if (!resp.ok) {
+            let bodyText = '';
+            try {
+                bodyText = await resp.text();
+            } catch {
+                // Ignore body read error.
+            }
+            const detail = _extractErrorDetailFromBody(bodyText);
+            const errMsg = _formatHttpError(resp.status, detail, 'chat');
+            return { ok: false, message: errMsg, latencyMs, error: errMsg };
+        }
+
+        let payload = null;
+        try {
+            payload = await resp.json();
+        } catch {
+            const errMsg = '接口返回的内容无法解析为 JSON，请检查 API 地址是否正确。';
+            return { ok: false, message: errMsg, latencyMs, error: errMsg };
+        }
+
+        if (payload && typeof payload === 'object' && payload.error && !payload.choices) {
+            const detail = typeof payload.error === 'string'
+                ? payload.error
+                : String(payload.error?.message || JSON.stringify(payload.error));
+            const errMsg = `接口返回错误：${detail.slice(0, 220)}`;
+            return { ok: false, message: errMsg, latencyMs, error: errMsg };
+        }
+
+        return {
+            ok: true,
+            message: `连接成功（模型：${targetModel}，耗时 ${latencyMs}ms）。`,
+            latencyMs,
+        };
+    } catch (err) {
+        const latencyMs = Date.now() - startTime;
+        if (mergedSignal.aborted) {
+            const errMsg = isTimedOut()
+                ? '连接测试超时，请检查接口地址、模型响应速度或网络代理设置。'
+                : '已取消连接测试。';
+            return { ok: false, message: errMsg, latencyMs, error: errMsg };
+        }
+        const errMsg = _formatNetworkError(err);
+        return { ok: false, message: errMsg, latencyMs, error: errMsg };
+    } finally {
+        cleanup();
+    }
+}
+
+/**
+ * Tests connectivity for any assistant source (`inherit`, `custom:<id>`, or ST Connection Profile ID).
+ * @param {{ profileChoice?: string, modelOverride?: string, signal?: AbortSignal, timeoutMs?: number }} [params]
+ * @returns {Promise<{ ok: boolean, message: string, latencyMs: number, resolvedLabel: string, error?: string }>}
+ */
+export async function testRoleConnection({
+    profileChoice = 'inherit',
+    modelOverride = '',
+    signal,
+    timeoutMs = 20000,
+} = {}) {
+    const startTime = Date.now();
+    const choice = String(profileChoice || 'inherit').trim();
+    const cleanModel = String(modelOverride ?? '').trim();
+
+    if (choice.startsWith('custom:')) {
+        const apiId = choice.slice('custom:'.length).trim();
+        const api = getCustomApiById(apiId);
+        if (!api) {
+            const errMsg = '未找到所选的自定义 API（可能已被删除），请重新选择接口来源。';
+            return {
+                ok: false,
+                message: errMsg,
+                latencyMs: 0,
+                resolvedLabel: '未找到自定义接口',
+                error: errMsg,
+            };
+        }
+        const effectiveModel = cleanModel || String(api.defaultModel || '').trim() || String(api.models?.[0] || '').trim();
+        const resolvedLabel = effectiveModel ? `${api.name}（${effectiveModel}）` : api.name;
+        const res = await testCustomApiConnection({
+            baseUrl: api.baseUrl,
+            apiKey: api.apiKey,
+            model: effectiveModel,
+            signal,
+            timeoutMs,
+        });
+        return {
+            ok: res.ok,
+            message: res.message,
+            latencyMs: res.latencyMs,
+            resolvedLabel,
+            ...(res.error ? { error: res.error } : {}),
+        };
+    }
+
+    const ctx = getContext();
+    if (!ctx) {
+        const errMsg = '未检测到酒馆运行环境，无法测试当前连接。';
+        return {
+            ok: false,
+            message: errMsg,
+            latencyMs: 0,
+            resolvedLabel: '酒馆当前接口',
+            error: errMsg,
+        };
+    }
+
+    const profileId = resolveProfileId(choice);
+    const profiles = getAvailableConnectionProfiles();
+    const matchedProfile = profileId ? profiles.find((p) => p.id === profileId) : null;
+    const oai = ctx.chatCompletionSettings || {};
+
+    let resolvedLabel = '酒馆当前接口';
+    if (profileId) {
+        const pName = matchedProfile?.name || profileId;
+        const mLabel = cleanModel || matchedProfile?.model || '';
+        resolvedLabel = mLabel ? `酒馆连接预设：${pName}（${mLabel}）` : `酒馆连接预设：${pName}`;
+    } else {
+        const activeModel =
+            cleanModel ||
+            (typeof ctx.getChatCompletionModel === 'function'
+                ? ctx.getChatCompletionModel()
+                : oai.custom_model || oai.openai_model || '');
+        resolvedLabel = activeModel ? `酒馆当前接口（${activeModel}）` : '酒馆当前接口';
+    }
+
+    const { signal: mergedSignal, isTimedOut, cleanup } = _createCombinedSignal(signal, timeoutMs);
+    try {
+        const overridePayload = _buildStModelOverridePayload(cleanModel, matchedProfile);
+        const resp = await _dispatchStRequest(
+            ctx,
+            profileId,
+            [{ role: 'user', content: '请回复OK' }],
+            16,
+            mergedSignal,
+            overridePayload,
+            cleanModel,
+        );
+        const latencyMs = Date.now() - startTime;
+
+        if (!resp) {
+            const errMsg = '接口返回为空，请检查酒馆 API 配置或模型名称。';
+            return { ok: false, message: errMsg, latencyMs, resolvedLabel, error: errMsg };
+        }
+        if (typeof resp === 'object' && resp.error && !resp.choices) {
+            const detail = typeof resp.error === 'string'
+                ? resp.error
+                : String(resp.error?.message || JSON.stringify(resp.error));
+            const status = _extractStatusFromError(resp.error);
+            const errMsg = status
+                ? _formatHttpError(status, detail, 'chat')
+                : `接口返回错误：${detail.slice(0, 220)}`;
+            return { ok: false, message: errMsg, latencyMs, resolvedLabel, error: errMsg };
+        }
+
+        return {
+            ok: true,
+            message: `连接成功（${resolvedLabel}，耗时 ${latencyMs}ms）。`,
+            latencyMs,
+            resolvedLabel,
+        };
+    } catch (err) {
+        const latencyMs = Date.now() - startTime;
+        if (mergedSignal.aborted) {
+            const errMsg = isTimedOut()
+                ? '连接测试超时，请检查酒馆 API 配置或网络代理设置。'
+                : '已取消连接测试。';
+            return { ok: false, message: errMsg, latencyMs, resolvedLabel, error: errMsg };
+        }
+        const status = _extractStatusFromError(err);
+        const errMsg = status
+            ? _formatHttpError(status, String(err?.message || '').slice(0, 200), 'chat')
+            : _formatNetworkError(err);
+        return { ok: false, message: errMsg, latencyMs, resolvedLabel, error: errMsg };
+    } finally {
+        cleanup();
+    }
 }
 
 /**
@@ -417,12 +936,17 @@ function _parseStructuredResponse(resp, expectedToolName) {
         }
     }
 
-    const rawContent =
-        typeof message.content === 'string'
-            ? message.content
-            : typeof resp?.content === 'string'
-                ? resp.content
-                : '';
+    let rawContent = '';
+    if (typeof message.content === 'string') {
+        rawContent = message.content;
+    } else if (Array.isArray(message.content)) {
+        rawContent = message.content
+            .map((part) => (typeof part === 'string' ? part : String(part?.text || '')))
+            .join('\n');
+    } else if (typeof resp?.content === 'string') {
+        rawContent = resp.content;
+    }
+
     const cleaned = stripUpstreamArtifacts(rawContent);
     const ref = inspectForRefusal(cleaned);
     if (ref.refused) {
@@ -442,8 +966,46 @@ function _parseStructuredResponse(resp, expectedToolName) {
     return { ok: false, data: null, rawText: cleaned, refused: false, error: 'no_structured_output' };
 }
 
-async function _dispatchRequest(ctx, profileId, messages, safeMaxTokens, signal, overridePayload) {
+function _buildJsonFallbackMessages(messages, toolSchema) {
+    const cloned = Array.isArray(messages) ? messages.map((m) => ({ ...m })) : [];
+    const schemaJson = JSON.stringify(toolSchema || { type: 'object' });
+    cloned.push({
+        role: 'user',
+        content:
+            '请仅输出一个合法的 JSON 对象，不要包含额外解释文字，严格符合以下 JSON Schema：\n' +
+            schemaJson,
+    });
+    return cloned;
+}
+
+function _buildStModelOverridePayload(modelOverride, matchedProfile = null) {
+    const cleanModel = String(modelOverride ?? '').trim();
+    if (!cleanModel) {
+        return {};
+    }
+    const out = { model: cleanModel };
+    if (matchedProfile?.api === 'custom') {
+        out.custom_model = cleanModel;
+    }
+    return out;
+}
+
+async function _dispatchStRequest(
+    ctx,
+    profileId,
+    messages,
+    safeMaxTokens,
+    signal,
+    overridePayload,
+    modelOverride = '',
+) {
+    const cleanModel = String(modelOverride ?? '').trim();
+
     if (profileId && typeof ctx?.ConnectionManagerRequestService?.sendRequest === 'function') {
+        const finalOverride = { ...(overridePayload || {}) };
+        if (cleanModel) {
+            finalOverride.model = cleanModel;
+        }
         return await ctx.ConnectionManagerRequestService.sendRequest(
             profileId,
             messages,
@@ -455,27 +1017,40 @@ async function _dispatchRequest(ctx, profileId, messages, safeMaxTokens, signal,
                 includePreset: false,
                 includeInstruct: false,
             },
-            overridePayload,
+            finalOverride,
         );
     }
 
     if (typeof ctx?.ChatCompletionService?.processRequest === 'function') {
         const oai = ctx.chatCompletionSettings || {};
+        const source = oai.chat_completion_source || 'custom';
         const activeModel =
             typeof ctx.getChatCompletionModel === 'function'
                 ? ctx.getChatCompletionModel()
                 : oai.custom_model || oai.openai_model || '';
         const reqData = {
-            chat_completion_source: oai.chat_completion_source || 'custom',
+            chat_completion_source: source,
             model: activeModel,
             messages,
             max_tokens: safeMaxTokens,
             stream: false,
-            ...overridePayload,
         };
-        if (oai.custom_url) {
-            reqData.custom_url = oai.custom_url;
+
+        for (const key of PASSTHROUGH_OAI_KEYS) {
+            if (oai[key] !== undefined && oai[key] !== null && oai[key] !== '') {
+                reqData[key] = oai[key];
+            }
         }
+
+        Object.assign(reqData, overridePayload || {});
+
+        if (cleanModel) {
+            reqData.model = cleanModel;
+            if (source === 'custom' || Object.prototype.hasOwnProperty.call(oai, 'custom_model')) {
+                reqData.custom_model = cleanModel;
+            }
+        }
+
         return await ctx.ChatCompletionService.processRequest(
             reqData,
             { extractData: false },
@@ -484,46 +1059,146 @@ async function _dispatchRequest(ctx, profileId, messages, safeMaxTokens, signal,
         );
     }
 
-    throw new Error('No SillyTavern ChatCompletion/ConnectionManager request service available');
+    throw new Error('酒馆当前没有可用的聊天接口服务，请检查 API 连接设置。');
 }
 
-/**
- * Calls a structured subagent via ST's ConnectionManagerRequestService (fallback ChatCompletionService)
- * using primary 1-tool `tool_choice: "required"` (bypassing vertex2openai compose_reply, console prefill,
- * and safety_score HTML) with automatic 1-shot fallback to ST's `json_schema` field.
- */
-export async function callStructuredSubagent({
-    profileChoice = 'inherit',
+async function _postCustomChatCompletion(endpoint, apiKey, bodyObj, mergedSignal, isTimedOut) {
+    try {
+        const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: _buildAuthHeaders(apiKey, true),
+            body: JSON.stringify(bodyObj),
+            signal: mergedSignal,
+        });
+
+        if (!resp.ok) {
+            let bodyText = '';
+            try {
+                bodyText = await resp.text();
+            } catch {
+                // Ignore body read error.
+            }
+            const detail = _extractErrorDetailFromBody(bodyText);
+            return {
+                ok: false,
+                status: resp.status,
+                json: null,
+                aborted: false,
+                networkError: false,
+                error: _formatHttpError(resp.status, detail, 'chat'),
+            };
+        }
+
+        let json = null;
+        try {
+            json = await resp.json();
+        } catch {
+            return {
+                ok: false,
+                status: resp.status,
+                json: null,
+                aborted: false,
+                networkError: false,
+                error: '接口返回的内容无法解析为 JSON。',
+            };
+        }
+
+        return {
+            ok: true,
+            status: resp.status,
+            json,
+            aborted: false,
+            networkError: false,
+            error: null,
+        };
+    } catch (err) {
+        if (mergedSignal.aborted) {
+            return {
+                ok: false,
+                status: 0,
+                json: null,
+                aborted: true,
+                networkError: false,
+                error: isTimedOut() ? '请求超时' : 'aborted',
+            };
+        }
+        return {
+            ok: false,
+            status: 0,
+            json: null,
+            aborted: false,
+            networkError: err instanceof TypeError,
+            error: _formatNetworkError(err),
+        };
+    }
+}
+
+async function _callCustomApiStructured({
+    apiId,
+    modelOverride,
     messages,
-    maxTokens = 2048,
-    reasoningEffort = 'low',
-    timeoutMs = 35000,
+    safeMaxTokens,
+    reasoningEffort,
+    timeoutMs,
     signal,
-    toolName = 'submit_brief',
-    toolDescription = 'Submit the structured backstage brief.',
-    toolSchema = { type: 'object', properties: {}, required: [] },
-    fallbackJsonSchemaName,
+    toolName,
+    toolDescription,
+    toolSchema,
+    startTime,
 }) {
-    const startTime = Date.now();
-    const ctx = getContext();
-    if (!ctx) {
+    const api = getCustomApiById(apiId);
+    if (!api) {
         return {
             ok: false,
             data: null,
             rawText: '',
             refused: false,
-            error: 'missing_st_context',
-            durationMs: 0,
+            error: '未找到所选的自定义 API（可能已被删除），请重新选择接口来源。',
+            durationMs: Date.now() - startTime,
             usedFallback: false,
         };
     }
 
-    const safeMaxTokens = Math.max(2048, Math.floor(Number(maxTokens) || 2048));
-    const profileId = resolveProfileId(profileChoice);
+    const endpoint = buildEndpointUrl(api.baseUrl, '/chat/completions');
+    if (!endpoint) {
+        return {
+            ok: false,
+            data: null,
+            rawText: '',
+            refused: false,
+            error: `自定义 API「${api.name}」未配置有效的接口地址。`,
+            durationMs: Date.now() - startTime,
+            usedFallback: false,
+        };
+    }
+
+    const targetModel =
+        String(modelOverride ?? '').trim() ||
+        String(api.defaultModel ?? '').trim() ||
+        String(api.models?.[0] ?? '').trim();
+
+    if (!targetModel) {
+        return {
+            ok: false,
+            data: null,
+            rawText: '',
+            refused: false,
+            error: `自定义 API「${api.name}」尚未指定模型，请设置默认模型或在助手栏填写模型名称。`,
+            durationMs: Date.now() - startTime,
+            usedFallback: false,
+        };
+    }
+
+    const cleanEffort = String(reasoningEffort ?? '').trim();
     const { signal: mergedSignal, isTimedOut, cleanup } = _createCombinedSignal(signal, timeoutMs);
 
     try {
-        const primaryOverride = {
+        // Attempt 1: standard OpenAI 1-tool call (only attach reasoning_effort when explicitly set).
+        const primaryBody = {
+            model: targetModel,
+            messages,
+            max_tokens: safeMaxTokens,
+            stream: false,
             tools: [
                 {
                     type: 'function',
@@ -536,19 +1211,249 @@ export async function callStructuredSubagent({
             ],
             tool_choice: 'required',
         };
-        if (reasoningEffort) {
-            primaryOverride.reasoning_effort = reasoningEffort;
+        if (cleanEffort) {
+            primaryBody.reasoning_effort = cleanEffort;
+        }
+
+        const primaryRes = await _postCustomChatCompletion(
+            endpoint,
+            api.apiKey,
+            primaryBody,
+            mergedSignal,
+            isTimedOut,
+        );
+
+        let primaryError = primaryRes.error;
+        if (primaryRes.ok) {
+            const parsed = _parseStructuredResponse(primaryRes.json, toolName);
+            if (parsed.ok || parsed.refused) {
+                return {
+                    ...parsed,
+                    durationMs: Date.now() - startTime,
+                    usedFallback: false,
+                };
+            }
+            primaryError = parsed.error || '未能解析结构化输出';
+        }
+
+        const primaryNonRetryable =
+            primaryRes.aborted ||
+            primaryRes.networkError ||
+            NON_RETRYABLE_STATUS_SET.has(primaryRes.status) ||
+            NON_RETRYABLE_ERROR_RE.test(String(primaryError || ''));
+
+        if (primaryNonRetryable) {
+            return {
+                ok: false,
+                data: null,
+                rawText: '',
+                refused: false,
+                error: primaryError || '自定义 API 请求失败',
+                durationMs: Date.now() - startTime,
+                usedFallback: false,
+            };
+        }
+
+        // Attempt 2: strip tools / tool_choice / reasoning_effort, use json_object + JSON schema prompt.
+        const fallbackMessages = _buildJsonFallbackMessages(messages, toolSchema);
+        const jsonModeBody = {
+            model: targetModel,
+            messages: fallbackMessages,
+            max_tokens: safeMaxTokens,
+            stream: false,
+            response_format: { type: 'json_object' },
+        };
+
+        const jsonModeRes = await _postCustomChatCompletion(
+            endpoint,
+            api.apiKey,
+            jsonModeBody,
+            mergedSignal,
+            isTimedOut,
+        );
+
+        let attempt2Error = jsonModeRes.error;
+        if (jsonModeRes.ok) {
+            const parsed = _parseStructuredResponse(jsonModeRes.json, toolName);
+            if (parsed.ok || parsed.refused) {
+                return {
+                    ...parsed,
+                    durationMs: Date.now() - startTime,
+                    usedFallback: true,
+                };
+            }
+            attempt2Error = parsed.error || '未能解析 JSON 输出';
+        }
+
+        const attempt2NonRetryable =
+            jsonModeRes.aborted ||
+            jsonModeRes.networkError ||
+            NON_RETRYABLE_STATUS_SET.has(jsonModeRes.status) ||
+            NON_RETRYABLE_ERROR_RE.test(String(attempt2Error || ''));
+
+        if (attempt2NonRetryable) {
+            return {
+                ok: false,
+                data: null,
+                rawText: '',
+                refused: false,
+                error: attempt2Error || primaryError || '自定义 API 请求失败',
+                durationMs: Date.now() - startTime,
+                usedFallback: true,
+            };
+        }
+
+        // Attempt 3: if json_object returned 400/422 (or unsupported response_format), retry plain JSON prompt only.
+        const shouldTryPlainJson =
+            jsonModeRes.status === 400 ||
+            jsonModeRes.status === 422 ||
+            BAD_REQUEST_ERROR_RE.test(String(attempt2Error || ''));
+
+        if (!shouldTryPlainJson) {
+            return {
+                ok: false,
+                data: null,
+                rawText: '',
+                refused: false,
+                error: attempt2Error || primaryError || '自定义 API 结构化调用失败',
+                durationMs: Date.now() - startTime,
+                usedFallback: true,
+            };
+        }
+
+        const plainBody = {
+            model: targetModel,
+            messages: fallbackMessages,
+            max_tokens: safeMaxTokens,
+            stream: false,
+        };
+
+        const plainRes = await _postCustomChatCompletion(
+            endpoint,
+            api.apiKey,
+            plainBody,
+            mergedSignal,
+            isTimedOut,
+        );
+
+        if (plainRes.ok) {
+            const parsed = _parseStructuredResponse(plainRes.json, toolName);
+            return {
+                ...parsed,
+                durationMs: Date.now() - startTime,
+                usedFallback: true,
+            };
+        }
+
+        return {
+            ok: false,
+            data: null,
+            rawText: '',
+            refused: false,
+            error: plainRes.error || attempt2Error || primaryError || '自定义 API 请求失败',
+            durationMs: Date.now() - startTime,
+            usedFallback: true,
+        };
+    } finally {
+        cleanup();
+    }
+}
+
+/**
+ * Calls a structured subagent via:
+ * - Branch A (`custom:<id>`): direct fetch to user's custom OpenAI-compatible API with 3-tier compatibility fallback
+ *   (tools -> json_object without reasoning_effort -> plain JSON prompt)
+ * - Branch B (`inherit`): ST selected Connection Profile or ChatCompletionService with full reverse-proxy passthrough
+ *   and optional `modelOverride`
+ * - Branch C (ST Connection Profile ID): ST ConnectionManagerRequestService with optional `modelOverride`
+ *   and safe fallback dropping `reasoning_effort`.
+ */
+export async function callStructuredSubagent({
+    profileChoice = 'inherit',
+    modelOverride = '',
+    messages,
+    maxTokens = 2048,
+    reasoningEffort = '',
+    timeoutMs = 35000,
+    signal,
+    toolName = 'submit_brief',
+    toolDescription = 'Submit the structured backstage brief.',
+    toolSchema = { type: 'object', properties: {}, required: [] },
+    fallbackJsonSchemaName,
+}) {
+    const startTime = Date.now();
+    const choice = String(profileChoice || 'inherit').trim();
+    const safeMaxTokens = Math.max(2048, Math.floor(Number(maxTokens) || 2048));
+    const cleanModelOverride = String(modelOverride ?? '').trim();
+    const cleanEffort = String(reasoningEffort ?? '').trim();
+
+    // Branch A: Direct custom OpenAI-compatible API.
+    if (choice.startsWith('custom:')) {
+        return await _callCustomApiStructured({
+            apiId: choice.slice('custom:'.length).trim(),
+            modelOverride: cleanModelOverride,
+            messages,
+            safeMaxTokens,
+            reasoningEffort: cleanEffort,
+            timeoutMs,
+            signal,
+            toolName,
+            toolDescription,
+            toolSchema,
+            startTime,
+        });
+    }
+
+    // Branch B & C: SillyTavern native connection pathways.
+    const ctx = getContext();
+    if (!ctx) {
+        return {
+            ok: false,
+            data: null,
+            rawText: '',
+            refused: false,
+            error: '未检测到酒馆运行环境',
+            durationMs: 0,
+            usedFallback: false,
+        };
+    }
+
+    const profileId = resolveProfileId(choice);
+    const matchedProfile = profileId
+        ? getAvailableConnectionProfiles().find((p) => p.id === profileId) || null
+        : null;
+    const baseModelOverride = _buildStModelOverridePayload(cleanModelOverride, matchedProfile);
+    const { signal: mergedSignal, isTimedOut, cleanup } = _createCombinedSignal(signal, timeoutMs);
+
+    try {
+        const primaryOverride = {
+            ...baseModelOverride,
+            tools: [
+                {
+                    type: 'function',
+                    function: {
+                        name: toolName,
+                        description: toolDescription,
+                        parameters: toolSchema,
+                    },
+                },
+            ],
+            tool_choice: 'required',
+        };
+        if (cleanEffort) {
+            primaryOverride.reasoning_effort = cleanEffort;
         }
 
         let primaryError = null;
         try {
-            const resp = await _dispatchRequest(
+            const resp = await _dispatchStRequest(
                 ctx,
                 profileId,
                 messages,
                 safeMaxTokens,
                 mergedSignal,
                 primaryOverride,
+                cleanModelOverride,
             );
             const parsed = _parseStructuredResponse(resp, toolName);
             if (parsed.ok || parsed.refused) {
@@ -566,7 +1471,7 @@ export async function callStructuredSubagent({
                     data: null,
                     rawText: '',
                     refused: false,
-                    error: isTimedOut() ? 'timeout' : 'aborted',
+                    error: isTimedOut() ? '请求超时' : 'aborted',
                     durationMs: Date.now() - startTime,
                     usedFallback: false,
                 };
@@ -574,8 +1479,8 @@ export async function callStructuredSubagent({
             primaryError = String(err?.message || err || 'primary_error');
         }
 
-        // Do not retry on rate-limit/quota errors or aborts.
-        if (mergedSignal.aborted || /\b(?:429|503)\b|rate.?limit|quota|resource_exhausted/i.test(primaryError)) {
+        // Do not retry on auth, rate-limit/quota errors, or aborts.
+        if (mergedSignal.aborted || NON_RETRYABLE_ERROR_RE.test(String(primaryError || ''))) {
             return {
                 ok: false,
                 data: null,
@@ -587,48 +1492,94 @@ export async function callStructuredSubagent({
             };
         }
 
-        // Automatic 1-shot fallback to ST's verified `json_schema` field.
+        // Fallback 1: ST's `json_schema` field WITHOUT `reasoning_effort` (maximum compatibility).
         const fallbackOverride = {
+            ...baseModelOverride,
             json_schema: {
                 name: fallbackJsonSchemaName || toolName,
                 strict: true,
                 value: toolSchema,
             },
         };
-        if (reasoningEffort) {
-            fallbackOverride.reasoning_effort = reasoningEffort;
-        }
+        const fallbackMessages = _buildJsonFallbackMessages(messages, toolSchema);
 
-        const fallbackMessages = Array.isArray(messages) ? messages.map((m) => ({ ...m })) : [];
-        fallbackMessages.push({
-            role: 'user',
-            content: 'Return ONLY a single valid JSON object matching the required schema with no markdown commentary.',
-        });
-
+        let fallback1Error = null;
         try {
-            const fbResp = await _dispatchRequest(
+            const fbResp = await _dispatchStRequest(
                 ctx,
                 profileId,
                 fallbackMessages,
                 safeMaxTokens,
                 mergedSignal,
                 fallbackOverride,
+                cleanModelOverride,
             );
             const fbParsed = _parseStructuredResponse(fbResp, toolName);
+            if (fbParsed.ok || fbParsed.refused) {
+                return {
+                    ...fbParsed,
+                    durationMs: Date.now() - startTime,
+                    usedFallback: true,
+                };
+            }
+            fallback1Error = fbParsed.error || 'fallback_unparsed';
+        } catch (fbErr) {
+            if (mergedSignal.aborted) {
+                return {
+                    ok: false,
+                    data: null,
+                    rawText: '',
+                    refused: false,
+                    error: isTimedOut() ? '请求超时' : 'aborted',
+                    durationMs: Date.now() - startTime,
+                    usedFallback: true,
+                };
+            }
+            fallback1Error = String(fbErr?.message || fbErr || primaryError);
+        }
+
+        if (
+            mergedSignal.aborted ||
+            NON_RETRYABLE_ERROR_RE.test(String(fallback1Error || '')) ||
+            !BAD_REQUEST_ERROR_RE.test(String(fallback1Error || ''))
+        ) {
             return {
-                ...fbParsed,
+                ok: false,
+                data: null,
+                rawText: '',
+                refused: false,
+                error: fallback1Error || primaryError,
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
             };
-        } catch (fbErr) {
+        }
+
+        // Fallback 2: plain JSON prompt without tools, json_schema, or reasoning_effort.
+        try {
+            const plainResp = await _dispatchStRequest(
+                ctx,
+                profileId,
+                fallbackMessages,
+                safeMaxTokens,
+                mergedSignal,
+                { ...baseModelOverride },
+                cleanModelOverride,
+            );
+            const plainParsed = _parseStructuredResponse(plainResp, toolName);
+            return {
+                ...plainParsed,
+                durationMs: Date.now() - startTime,
+                usedFallback: true,
+            };
+        } catch (plainErr) {
             return {
                 ok: false,
                 data: null,
                 rawText: '',
                 refused: false,
                 error: mergedSignal.aborted
-                    ? (isTimedOut() ? 'timeout' : 'aborted')
-                    : String(fbErr?.message || fbErr || primaryError),
+                    ? (isTimedOut() ? '请求超时' : 'aborted')
+                    : String(plainErr?.message || plainErr || fallback1Error || primaryError),
                 durationMs: Date.now() - startTime,
                 usedFallback: true,
             };

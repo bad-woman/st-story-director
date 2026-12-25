@@ -1,6 +1,6 @@
 export const EXT_KEY = 'st_story_director';
 export const EXT_PROMPT_KEY = 'st_story_director_brief';
-export const EXT_DISPLAY_NAME = 'Story Director';
+export const EXT_DISPLAY_NAME = '剧情导演助手';
 
 export const ALLOWED_INTERCEPT_TYPES = new Set([
     '',
@@ -12,9 +12,13 @@ export const ALLOWED_INTERCEPT_TYPES = new Set([
 
 export const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
+    customApis: Object.freeze([]),
     directorProfile: 'inherit',
+    directorModel: '',
     npcSandboxProfile: 'inherit',
+    npcModel: '',
     bookkeeperProfile: 'inherit',
+    bookkeeperModel: '',
     enableRole1Director: true,
     enableRole2Override: false,
     role2ModelOverride: '',
@@ -33,8 +37,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
     delegationPosture: 'balanced',
     scanUntriggeredWorldInfo: true,
     reviewBeforeWrite: false,
-    directorThinkingEffort: 'low',
-    npcThinkingEffort: 'minimal',
+    directorThinkingEffort: '',
+    npcThinkingEffort: '',
+    bookkeeperThinkingEffort: '',
     maxBriefChars: 2800,
     autoYieldSteppedThinking: true,
     autoYieldAmily2Detox: true,
@@ -45,9 +50,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 export const POSTURE_GUIDANCE = Object.freeze({
     conservative:
-        '【派单策略·保守】优先选择 action="write_now"（0 个盲视角 NPC），让主笔一气呵成。仅当出现明显多方信息差、重大伏笔回收、或场外角色即将打破僵局时，才提名 1 个最关键的盲视角 NPC。',
+        '【介入风格·省流保守】优先选择 action="write_now"（不额外模拟配角），让正文直接一气呵成。仅当出现明显多方信息差、关键伏笔回收、或场外配角即将打破僵局时，才提名 1 名最关键的配角独立反应。',
     balanced:
-        '【派单策略·均衡】日常抒情、亲密 1v1 或直觉已清晰的回合直接选 action="write_now"；当涉及多方对峙、暗线隐瞒、或需要未触发世界书/数据库因果联动时，按需提名 1-2 个掌握不同信息边界的盲视角 NPC。',
+        '【介入风格·均衡推荐】日常抒情、亲密互动或走向已清晰的回合直接选 action="write_now"；当涉及多方对峙、暗线隐瞒、或需要补充未触发的世界书/数据因果时，按需提名 1-2 名掌握不同信息边界的配角独立反应。',
     active:
-        '【派单策略·积极】凡是包含角色博弈、潜台词拉扯、群体互动或长线因果的实质场景，积极提名 1-3 个视角隔离的盲视角 NPC 贡献原始摩擦与意外反应；仅在极简过渡或纯抒情独白时选 action="write_now"。',
+        '【介入风格·积极参与】凡是包含人物博弈、潜台词拉扯、多人互动或长线因果的实质场景，积极提名 1-3 名视角独立的配角提供各自真实反应与摩擦；仅在极简过渡或纯独白时选 action="write_now"。',
 });
