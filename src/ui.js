@@ -1,3 +1,5 @@
+import { parseSeats } from './stage.js';
+import { routeWarning } from './prewrite.js';
 import { EXT_DISPLAY_NAME } from './constants.js';
 import {
     getContext,
@@ -266,6 +268,10 @@ function describeInjectionStatus(trace) {
             advice: '',
         };
     }
+    const labels = { preset_slot:'已放入预设系统插槽', budget_skip:'估算余量不足，未插入',
+        slot_missing:'未命中系统插槽，未插入', review_overflow:'审核后超限，未插入', unverified:'无法核验出站位置',
+        prompt_ready_splice:'已在玩家消息前插入', core_chat_direct:'已在出站消息中核验直插内容', extension_prompt:'已核验出站内容' };
+    if (labels[method]) return {cls:trace.injectionVerified ? 'sd-badge-ok' : 'sd-badge-warn', label: labels[method], advice:''};
     if (trace?.injectionVerified) {
         if (method === 'core_chat_direct') {
             return {
@@ -388,50 +394,62 @@ export function renderFlowBar() {
 
     const s = getSettings();
     const mainModel = getCurrentTavernModelName();
-    const mainOverrideFirst = s.enableRole2Override && s.role2ModelOverride
+    const stage = s.fastSignalMode === 'stage';
+    const compact = stage || s.fastSignalMode === 'fast_signal';
+    const mainOverrideFirst = !compact && s.enableRole2Override && s.role2ModelOverride
         ? String(s.role2ModelOverride).split(',')[0].trim()
         : '';
     const step3Full = mainOverrideFirst ? `临时:${mainOverrideFirst}` : mainModel;
 
+    const fastSignal = compact;
     const step1Full = describeRouteLabel(s.directorProfile, s.directorModel);
     const step2Full = describeRouteLabel(s.npcSandboxProfile, s.npcModel);
     const step4Full = describeRouteLabel(s.bookkeeperProfile, s.bookkeeperModel);
 
     const nodes = [
         {
-            step: '① 导演',
-            active: Boolean(s.enableRole1Director),
-            model: s.enableRole1Director ? compactFlowModel(step1Full) : '已关闭',
-            title: s.enableRole1Director ? `第 1 步导演策划：${step1Full}` : '第 1 步导演策划已关闭',
-            cls: s.enableRole1Director ? 'sd-flow-node' : 'sd-flow-node sd-flow-node-off',
+            step: '① 快讯',
+            active: Boolean(s.enableRole1Director || s.enableNpcSandbox),
+            model: fastSignal ? '并行短讯' : (s.enableRole1Director ? compactFlowModel(step1Full) : '已关闭'),
+            title: fastSignal
+                ? `Fast Signal：连续性与角色顾问并行；${step1Full} + ${step2Full}`
+                : (s.enableRole1Director ? `第 1 步导演策划：${step1Full}` : '第 1 步导演策划已关闭'),
+            cls: (fastSignal || s.enableRole1Director) ? 'sd-flow-node' : 'sd-flow-node sd-flow-node-off',
         },
         {
-            step: '② 角色',
-            active: Boolean(s.enableNpcSandbox),
-            model: s.enableNpcSandbox ? compactFlowModel(step2Full) : '已关闭',
-            title: s.enableNpcSandbox ? `第 2 步角色演练：${step2Full}` : '第 2 步角色演练已关闭',
-            cls: s.enableNpcSandbox ? 'sd-flow-node' : 'sd-flow-node sd-flow-node-off',
+            step: fastSignal ? '② 主笔' : '② 角色',
+            active: fastSignal ? true : Boolean(s.enableNpcSandbox),
+            model: fastSignal ? compactFlowModel(step3Full) : (s.enableNpcSandbox ? compactFlowModel(step2Full) : '已关闭'),
+            title: fastSignal
+                ? `主笔写正文（只生成一次）：${step3Full}`
+                : (s.enableNpcSandbox ? `第 2 步角色演练：${step2Full}` : '第 2 步角色演练已关闭'),
+            cls: fastSignal ? 'sd-flow-node sd-flow-node-main' : (s.enableNpcSandbox ? 'sd-flow-node' : 'sd-flow-node sd-flow-node-off'),
         },
-        {
+        ...(fastSignal ? [] : [{
             step: '③ 正文',
             active: true,
             model: compactFlowModel(step3Full),
             title: `第 3 步主笔写正文：${step3Full}`,
             cls: 'sd-flow-node sd-flow-node-main',
-        },
+        }]),
         {
             step: '④ 整理',
-            active: Boolean(s.enableContextDetox),
-            model: s.enableContextDetox
+            active: Boolean(s.enableContextDetox || s.enableAsyncBookkeeper),
+            model: (s.enableContextDetox || s.enableAsyncBookkeeper)
                 ? (s.enableAsyncBookkeeper ? compactFlowModel(step4Full) : `${compactFlowModel(step4Full)}·手动`)
                 : '已关闭',
-            title: s.enableContextDetox
+            title: (s.enableContextDetox || s.enableAsyncBookkeeper)
                 ? `第 4 步旧楼整理（${s.enableAsyncBookkeeper ? '写完后自动' : '仅手动'}）：${step4Full}`
                 : '第 4 步旧楼整理已关闭',
-            cls: s.enableContextDetox ? 'sd-flow-node sd-flow-node-post' : 'sd-flow-node sd-flow-node-off',
+            cls: (s.enableContextDetox || s.enableAsyncBookkeeper) ? 'sd-flow-node sd-flow-node-post' : 'sd-flow-node sd-flow-node-off',
         },
     ];
 
+    if (stage) {
+        nodes[0] = { step:'① 分席', model:'独立试演', title:'只用本席资料和可见输入', cls:'sd-flow-node' };
+        nodes[2] = { step:'③ 回看', model:s.enableCadenceTelemetry ? '本地' : '已关闭', title:'基于实际正文审计节奏', cls:'sd-flow-node sd-flow-node-post' };
+    }
+    updateStagePanel(s);
     bar.innerHTML = nodes.map((n, idx) => (
         `${idx > 0 ? '<span class="sd-flow-arrow" aria-hidden="true">→</span>' : ''}`
         + `<div class="${n.cls}" title="${escapeHtml(n.title)}">`
@@ -466,11 +484,11 @@ function syncStepCardVisibility() {
     toggleCard('sd_step1_card', 'sd_step1_body', Boolean(s.enableRole1Director));
     toggleCard('sd_step2_card', 'sd_step2_body', Boolean(s.enableNpcSandbox));
     toggleCard('sd_cadence_card', 'sd_cadence_body', Boolean(s.enableCadenceTelemetry));
-    toggleCard('sd_step4_card', 'sd_step4_body', Boolean(s.enableContextDetox));
+    toggleCard('sd_step4_card', 'sd_step4_body', true);
 
     const role2Body = document.getElementById('sd_role2_body');
     if (role2Body) {
-        role2Body.style.display = s.enableRole2Override ? 'block' : 'none';
+        role2Body.style.display = !s.fastSignalMode && s.enableRole2Override ? 'block' : 'none';
     }
 
     const recTip = document.getElementById('sd_rec_tip');
@@ -851,12 +869,31 @@ export function renderRunLogs() {
                 parts.push(`<div class="sd-inline-status sd-status-warn">${escapeHtml(inj.advice)}</div>`);
             }
 
+            if (tr.stage) {
+                const g = tr.stage;
+                parts.push(`<div class="sd-log-card"><strong>分席盲演 · 短调用完成 ${g.completedCount}/${g.requestedCount}</strong>${stageRows(g)}</div>`);
+            } else {
             // Step 1: Director
             const dir = tr.director || {};
+            const fs = tr.fastSignal || null;
             const dirModel = dir.routeLabel || dir.resolvedModel || '未记录';
-            let dirBadge = '<span class="sd-badge sd-badge-muted">未运行</span>';
+            let dirBadge = fs
+                ? `<span class="sd-badge ${fs.completedCount > 0 ? 'sd-badge-ok' : 'sd-badge-danger'}">Fast Signal ${fs.completedCount}/${fs.requestedCount} 路 · ${formatDuration(fs.durationMs)}</span>`
+                : '<span class="sd-badge sd-badge-muted">未运行</span>';
             const dirRows = [];
-            if (dir.refused) {
+            if (fs) {
+                if (fs.continuity) {
+                    if (fs.continuity.scene_anchor) dirRows.push(`<div><strong>场景锚点：</strong>${escapeHtml(fs.continuity.scene_anchor)}</div>`);
+                    if (fs.continuity.continuity_facts?.length) dirRows.push(`<div><strong>连续性事实：</strong><ul>${fs.continuity.continuity_facts.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul></div>`);
+                    if (fs.continuity.causal_pressure) dirRows.push(`<div><strong>因果压力：</strong>${escapeHtml(fs.continuity.causal_pressure)}</div>`);
+                }
+                if (fs.character) {
+                    if (fs.character.character_signals?.length) dirRows.push(`<div><strong>角色信号：</strong><ul>${fs.character.character_signals.map((x) => `<li>${escapeHtml(x.name)}：${escapeHtml(x.impulse || '')}；${escapeHtml(x.friction || '')}</li>`).join('')}</ul></div>`);
+                    if (fs.character.scene_focus) dirRows.push(`<div><strong>关系焦点：</strong>${escapeHtml(fs.character.scene_focus)}</div>`);
+                    if (fs.character.concrete_anchor) dirRows.push(`<div><strong>具体落点：</strong>${escapeHtml(fs.character.concrete_anchor)}</div>`);
+                }
+                if (fs.errors?.length) dirRows.push(`<div class="sd-trace-warn">${escapeHtml(fs.errors.join('；'))}</div>`);
+            } else if (dir.refused) {
                 dirBadge = '<span class="sd-badge sd-badge-danger">被拒答</span>';
                 dirRows.push(`<div class="sd-trace-error">${escapeHtml(formatDirectorError(dir.error, true))}</div>`);
             } else if (dir.error) {
@@ -895,16 +932,27 @@ export function renderRunLogs() {
             parts.push(`
                 <div class="sd-log-card">
                     <div class="sd-log-card-head">
-                        <strong>① 导演策划</strong>
+                        <strong>① ${fs ? '并行 Fast Signal 快讯' : '导演策划'}</strong>
                         <div>${dirBadge}</div>
                     </div>
-                    <div class="sd-trace-muted">调用模型：${escapeHtml(dirModel)} ｜ 耗时：${escapeHtml(formatDuration(dir.durationMs))}</div>
+                    <div class="sd-trace-muted">调用模型：${escapeHtml(fs?.routeLabel || dirModel)} ｜ 耗时：${escapeHtml(formatDuration(fs?.durationMs || dir.durationMs))}</div>
                     <div class="sd-log-kv">${dirRows.join('') || '<span class="sd-trace-muted">无输出</span>'}</div>
                 </div>
             `);
 
             // Step 2: NPC Reaction Rehearsal
             const npc = tr.npc || {};
+            if (tr.fastSignal) {
+                // Fast Signal's character pass is already rendered in the first card.
+                // Keep the legacy NPC card concise so old trace records remain readable.
+                parts.push(`
+                    <div class="sd-log-card">
+                        <div class="sd-log-card-head"><strong>② 角色独立演练</strong><span class="sd-badge sd-badge-muted">已并入 Fast Signal</span></div>
+                        <div class="sd-trace-muted">本模式不执行传统串行 NPC 演练，避免让轻量顾问变成第二个写作者。</div>
+                    </div>
+                `);
+            } else {
+            
             const npcModel = npc.routeLabel || npc.resolvedModel || '未记录';
             const impulses = Array.isArray(npc.impulses) ? npc.impulses : [];
             const npcErrors = Array.isArray(npc.errors) ? npc.errors.filter(Boolean) : [];
@@ -950,7 +998,9 @@ export function renderRunLogs() {
                     <div class="sd-log-kv">${npcRows.join('') || '<span class="sd-trace-muted">本轮未产出角色独立反应</span>'}</div>
                 </div>
             `);
+            }
 
+            }
             // Local Cadence Check
             const cad = tr.cadence;
             if (cad) {
@@ -958,7 +1008,7 @@ export function renderRunLogs() {
                 parts.push(`
                     <div class="sd-log-card">
                         <div class="sd-log-card-head">
-                            <strong>本地防套路与节奏检查（0ms 免费）</strong>
+                            <strong>本地防套路与节奏检查（本地）</strong>
                             <span class="sd-badge ${dirs.length > 0 ? 'sd-badge-synergy' : 'sd-badge-muted'}">${dirs.length > 0 ? `生成 ${dirs.length} 条提示` : '节奏正常'}</span>
                         </div>
                         <div>${escapeHtml(cad.summaryLine || '暂无足够历史楼层')}</div>
@@ -974,7 +1024,7 @@ export function renderRunLogs() {
             parts.push(`
                 <div class="sd-log-card">
                     <div class="sd-log-card-head">
-                        <strong>③ 送给主笔的完整「剧本备忘」原文（${briefLen} 字）</strong>
+                        <strong>写前生成的「剧本备忘」原文（${briefLen} 字）</strong>
                         ${briefText ? '<button type="button" class="menu_button sd-mini-btn" data-action="copy-brief">复制全文</button>' : ''}
                     </div>
                     <div class="sd-trace-muted">主笔模型：${escapeHtml(mainLabel)}${tr.onstageOverride?.model ? `（本轮临时切换为：${escapeHtml(tr.onstageOverride.model)}）` : ''}</div>
@@ -992,7 +1042,7 @@ export function renderRunLogs() {
     if (bkEl) {
         const bk = getLastBookkeeperTrace();
         if (!bk) {
-            bkEl.innerHTML = '<span class="sd-trace-muted">本聊天暂无第 4 步后台旧楼整理记录（默认关闭，开启后且达到旧楼阈值才会运行）。</span>';
+            bkEl.innerHTML = '<span class="sd-trace-muted">本聊天暂无第 4 步后台旧楼整理记录（默认关闭，开启后并配置路由才会自动运行）。</span>';
         } else {
             const triggerText = bk.trigger === 'manual' ? '手动整理' : '写完后后台自动';
             const statusCls = bk.error ? 'sd-text-err' : 'sd-text-ok';
@@ -1050,7 +1100,12 @@ export function syncSettingsToDom() {
     setValue('sd_chat_override', store.chat_enabled === true ? 'on' : store.chat_enabled === false ? 'off' : 'default');
 
     setChecked('sd_enable_role1', settings.enableRole1Director);
-    setValue('sd_director_mode', settings.directorMode || 'always');
+    setValue('sd_director_mode', settings.fastSignalMode || settings.directorMode || 'always');
+    setValue('sd_signal_ms', settings.fastSignalHardTimeoutMs);
+    setValue('sd_signal_chars', settings.fastSignalMaxChars);
+    setValue('sd_placement', settings.stagePlacement);
+    setValue('sd_stage_seats', store.stageSeats || '');
+    setValue('sd_visibility', store.stageVisibility || 'speech');
     setValue('sd_director_effort', settings.directorThinkingEffort ?? '');
     setValue('sd_posture', settings.delegationPosture || 'balanced');
     setChecked('sd_scan_wi', settings.scanUntriggeredWorldInfo);
@@ -1710,7 +1765,27 @@ function bindSettingsEvents() {
 
     bindCheckbox('sd_enabled', 'enabled');
     bindCheckbox('sd_enable_role1', 'enableRole1Director');
-    bindValue('sd_director_mode', 'directorMode');
+    bindValue('sd_director_mode', 'directorMode', (v) => {
+        const mode = String(v || 'always');
+        const s = getSettings();
+        s.fastSignalMode = ['stage', 'fast_signal'].includes(mode) ? mode : '';
+        cancelBookkeeperRun('mode_change', true);
+        return s.fastSignalMode ? 'always' : mode;
+    }, syncSettingsToDom);
+    bindValue('sd_signal_ms', 'fastSignalHardTimeoutMs', toInt(500, 6000, 6000), syncSettingsToDom);
+    bindValue('sd_signal_chars', 'fastSignalMaxChars', toInt(180, 1200, 1200), syncSettingsToDom);
+    bindValue('sd_placement', 'stagePlacement');
+    for (const [id, key] of [['sd_stage_seats', 'stageSeats'], ['sd_visibility', 'stageVisibility']]) {
+        const el = document.getElementById(id);
+        const onChange = () => {
+            getChatStore()[key] = el.value;
+            if (getContext()?.saveMetadataDebounced) getContext().saveMetadataDebounced();
+            else void saveChatStore();
+            updateStagePanel(getSettings());
+        };
+        el?.addEventListener('change', onChange);
+        if (el?.tagName === 'TEXTAREA') el.addEventListener('input', onChange);
+    }
     bindValue('sd_director_effort', 'directorThinkingEffort');
     bindValue('sd_posture', 'delegationPosture');
     bindCheckbox('sd_scan_wi', 'scanUntriggeredWorldInfo');
@@ -2030,7 +2105,11 @@ export function renderTraceCardOnMessage(mesId, trace) {
         : 'sd-trace-card';
 
     const summaryChips = [];
-    if (trace.director?.refused) {
+    if (trace.stage) summaryChips.push(`盲演 ${trace.stage.completedCount}/${trace.stage.requestedCount}`);
+    else if (trace.fastSignal) {
+        const fs = trace.fastSignal;
+        summaryChips.push(`快讯:${fs.completedCount}/${fs.requestedCount}路 ${formatDuration(fs.durationMs)}`);
+    } else if (trace.director?.refused) {
         summaryChips.push('①导演被拒答');
     } else if (trace.director?.error) {
         summaryChips.push('①导演失败');
@@ -2065,7 +2144,7 @@ export function renderTraceCardOnMessage(mesId, trace) {
     }
 
     const inj = describeInjectionStatus(trace);
-    const bodyParts = [];
+    const bodyParts = trace.stage ? [stageRows(trace.stage)] : [];
 
     if (trace.briefChars > 0) {
         bodyParts.push(
@@ -2102,6 +2181,19 @@ export function renderTraceCardOnMessage(mesId, trace) {
         }
     }
 
+    if (trace.fastSignal) {
+        const fs = trace.fastSignal;
+        if (fs.continuity) {
+            if (fs.continuity.scene_anchor) bodyParts.push(`<div class="sd-trace-row"><strong>连续性场景锚点：</strong>${escapeHtml(fs.continuity.scene_anchor)}</div>`);
+            if (fs.continuity.continuity_facts?.length) bodyParts.push(`<div class="sd-trace-row"><strong>连续性事实：</strong><ul>${fs.continuity.continuity_facts.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul></div>`);
+            if (fs.continuity.causal_pressure) bodyParts.push(`<div class="sd-trace-row"><strong>因果压力：</strong>${escapeHtml(fs.continuity.causal_pressure)}</div>`);
+        }
+        if (fs.character?.character_signals?.length) {
+            bodyParts.push(`<div class="sd-trace-row"><strong>角色快讯：</strong><ul>${fs.character.character_signals.map((x) => `<li>${escapeHtml(x.name)}：${escapeHtml(x.impulse || '')}；${escapeHtml(x.friction || '')}</li>`).join('')}</ul></div>`);
+        }
+        if (fs.errors?.length) bodyParts.push(`<div class="sd-trace-row sd-trace-warn">${escapeHtml(fs.errors.join('；'))}</div>`);
+    }
+
     if (trace.npc?.impulses?.length) {
         const npcMeta = [
             trace.npc.routeLabel ? `模型：${trace.npc.routeLabel}` : '',
@@ -2134,11 +2226,46 @@ export function renderTraceCardOnMessage(mesId, trace) {
         );
     }
     if (trace.briefChars > 0) {
-        bodyParts.push(`<div class="sd-trace-row sd-trace-muted">本轮已向主笔附带 ${trace.briefChars} 字剧本备忘（可在插件「运行记录」查看全文，绝不修改聊天记录）</div>`);
+        bodyParts.push(`<div class="sd-trace-row sd-trace-muted">本轮准备了 ${trace.briefChars} 字剧本备忘（可在插件「运行记录」查看全文，绝不修改聊天记录）</div>`);
     }
 
     card.innerHTML = `
         <summary>${escapeHtml(EXT_DISPLAY_NAME)} · ${escapeHtml(summaryChips.join(' · ') || '已运行')}</summary>
         <div class="sd-trace-body">${bodyParts.join('') || '<div class="sd-trace-muted">本轮正常回复，未附加额外提示</div>'}</div>
     `;
+}
+
+function updateStagePanel(s) {
+    const byId = id => document.getElementById(id);
+    const stage = s.fastSignalMode === 'stage', compact = stage || s.fastSignalMode === 'fast_signal';
+    const show = (el, on) => { if (el) el.style.display = on ? '' : 'none'; };
+    const text = (el, v) => { if (el) el.textContent = v; };
+    for (const id of ['sd_stage_panel']) show(byId(id), stage);
+    show(byId('sd_step4_card'), !stage);
+    show(byId('sd_signal_limits'), compact);
+    for (const el of document.querySelectorAll('#sd_settings_root .sd-legacy-item')) show(el, !stage);
+    show(byId('sd_enable_role2')?.closest('label'), !compact);
+    const seats = parseSeats(getChatStore().stageSeats, getContext()?.name1);
+    text(byId('sd_stage_status'), seats.length ? `有效席位：${seats.map(x => x.name).join('、')}。调整场景后请同步更新本席资料。` : '未设席位，仅本地节奏检查，不发演员请求。');
+    const warnings = [];
+    for (const [i, role] of ROLE_CONFIGS.slice(0,2).entries()) {
+        const legacyName = i ? '角色演练' : '导演策划';
+        const tag = stage ? `席位 ${i+1} · ${seats[i]?.name || '未设演员'}` : `步骤 ${i+1} · ${compact ? (i ? '角色快讯' : '连续性快讯') : legacyName}`;
+        const card = byId(`sd_step${i+1}_card`);
+        text(card?.querySelector('.sd-step-title strong'), tag);
+        text(card?.querySelector('.sd-step-badge'), compact ? '写前并行' : `写前第 ${i+1} 步`);
+        const active = i ? s.enableNpcSandbox : s.enableRole1Director;
+        const warn = routeWarning(s[role.profileSettingKey], s[role.modelSettingKey]);
+        if (warn && active && (!stage || seats[i])) warnings.push(`${tag}：${compact ? warn : '传统模式可能使用当前主笔，请检查路由'}`);
+    }
+    if (!stage && s.enableAsyncBookkeeper && routeWarning(s.bookkeeperProfile, s.bookkeeperModel)) warnings.push('后台整理：请指定可用的辅助模型');
+    text(byId('sd_first_desc'), stage ? '只使用第一席的资料与可见输入，最多 240 输出 tokens。' : compact ? '连续性与因果压力，可能与数据库推进重复。' : '策划与设定核对，传统模式没有 6 秒总时限。');
+    text(byId('sd_second_desc'), stage ? '独立请求，不接收第一席的资料或输出。' : compact ? '角色立场与现场焦点。' : '按传统流程演练角色反应。');
+    text(byId('sd_route_warn'), warnings.join('；'));
+    show(byId('sd_route_warn'), warnings.length > 0);
+}
+function stageRows(stage) {
+    const rows = [stage.routeLabel, ...stage.actors.map(a => `${a.name}：${a.move} · ${a.ms} ms`), ...stage.diagnostics,
+        stage.rhythm?.reason, stage.rhythm?.cue && `节拍建议：${stage.rhythm.cue}`, stage.audit && `实际正文：${stage.audit}`];
+    return rows.filter(Boolean).map(x => `<div class="sd-trace-row">${escapeHtml(x)}</div>`).join('');
 }

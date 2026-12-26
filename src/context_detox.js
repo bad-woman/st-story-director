@@ -22,7 +22,7 @@ export function applyContextDetox(coreChat, ecosystem, isContinue = false) {
     const settings = getSettings();
     const ctx = getContext();
 
-    if (!Array.isArray(coreChat) || !settings.enableContextDetox || ecosystem?.shouldYieldDetox) {
+    if (!Array.isArray(coreChat) || coreChat === ctx?.chat || !settings.enableContextDetox || ecosystem?.shouldYieldDetox) {
         return {
             active: false,
             swappedCount: 0,

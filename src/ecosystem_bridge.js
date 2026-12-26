@@ -5,8 +5,7 @@ import { sanitizeProse, truncateText } from './tag_sanitizer.js';
 const TABLE_EDIT_FOOTER_RE =
     /(?:^|\n)(?:<tableEdit\b[\s\S]*|<!--\s*tableEdit[\s\S]*|(?:【|\[)?(?:表格编辑规则|表格更新规则|editRules|Table Edit Rules)(?:】|\])?[\s\S]*|.*(?:insertRow|updateRow|deleteRow)\s*\([\s\S]*)/i;
 
-const CJK_SEQ_RE = /[\u4e00-\u9fff]{2,}/g;
-const LATIN_WORD_RE = /[a-z0-9_'-]{2,}/gi;
+const QUERY_WORD_RE = /[\u4e00-\u9fff]{2,}|[a-z0-9_'-]{2,}/gi;
 const STOP_WORDS = new Set([
     'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'been', 'were',
     'what', 'when', 'where', 'which', 'about', 'into', 'your', 'their', 'there',
@@ -70,11 +69,11 @@ function _countGuidedInjects(ctx) {
 /**
  * Live read-only detection of coexisting SillyTavern plugins and settings.
  */
-export function detectEcosystem() {
+export function detectEcosystem(options = {}) {
     const ctx = getContext();
     const extSettings = ctx?.extensionSettings || {};
 
-    const dt = extSettings.muyoo_dataTable;
+    const dt = options.skipDatabase ? null : extSettings.muyoo_dataTable;
     const dtPresent = Boolean(dt && typeof dt === 'object');
     const dtEnabled = Boolean(dtPresent && dt.isExtensionAble !== false);
     const dtStepByStep = Boolean(dtEnabled && dt.step_by_step);
@@ -153,7 +152,7 @@ export function detectEcosystem() {
         present: Boolean(extSettings.memoryBooks || extSettings.memory_books),
     };
 
-    const rawDepth =
+    const rawDepth = options.skipWorldInfo ? 4 :
         ctx?.worldInfoSettings?.world_info_depth ??
         ctx?.chatCompletionSettings?.world_info_depth ??
         globalThis.world_info_depth ??
@@ -290,6 +289,9 @@ export function readDatabaseTableText(eco) {
     try {
         if (typeof ctx.substituteParams === 'function') {
             const substituted = ctx.substituteParams('{{tableData}}');
+            // This macro is synchronous in ST. If a third-party wrapper returns
+            // a promise, don't await it or leak its rejection; use local sheets.
+            if (typeof substituted?.then === 'function') Promise.resolve(substituted).catch(() => {});
             if (
                 typeof substituted === 'string' &&
                 substituted.trim() &&
@@ -422,39 +424,54 @@ export function readGuidedInstructions() {
     return truncateText(collected.join('\n---\n'), 1200);
 }
 
-function _tokenizeQuery(text) {
-    const clean = String(text ?? '').toLowerCase();
+// Give every recent floor a share of the token budget. Work backwards even
+// within an uninterrupted CJK run: its first 24 chars may be long out of date.
+function _tokenizeQuery(parts) {
     const tokens = new Set();
-
-    const latinMatches = clean.match(LATIN_WORD_RE) || [];
-    for (const w of latinMatches) {
-        if (w.length >= 2 && !STOP_WORDS.has(w)) {
-            tokens.add(w);
-        }
-    }
-
-    const cjkSeqs = clean.match(CJK_SEQ_RE) || [];
-    for (const seq of cjkSeqs) {
-        if (seq.length <= 6 && !STOP_WORDS.has(seq)) {
-            tokens.add(seq);
-        }
-        // Add 2-char and 3-char sliding n-grams for Chinese keyword recall.
-        const maxLen = Math.min(seq.length, 24);
-        for (let i = 0; i < maxLen - 1; i++) {
-            const bi = seq.slice(i, i + 2);
-            if (!STOP_WORDS.has(bi)) {
-                tokens.add(bi);
-            }
-            if (i + 3 <= maxLen) {
-                const tri = seq.slice(i, i + 3);
-                if (!STOP_WORDS.has(tri)) {
-                    tokens.add(tri);
-                }
+    const add = (word) => {
+        if (!STOP_WORDS.has(word)) tokens.add(word);
+    };
+    for (let i = 0; i < parts.length; i++) {
+        const limit = tokens.size + Math.floor((80 - tokens.size) / (parts.length - i));
+        const words = parts[i].toLowerCase().match(QUERY_WORD_RE) || [];
+        for (let j = words.length - 1; j >= 0 && tokens.size < limit; j--) {
+            const word = words[j];
+            if (word.charCodeAt(0) < 128 || word.length <= 6) add(word);
+            if (word.charCodeAt(0) < 128) continue;
+            for (let k = word.length; k >= 2 && tokens.size < limit; k--) {
+                add(word.slice(k - 2, k));
+                if (k >= 3 && tokens.size < limit) add(word.slice(k - 3, k));
             }
         }
     }
+    return Array.from(tokens);
+}
 
-    return Array.from(tokens).slice(0, 80);
+function _recentQuery(coreChat, latestUserText, stopped) {
+    const parts = new Set();
+    const add = (raw) => {
+        // Keep the synchronous sanitation pass bounded even for a novel-length
+        // floor. Ignore any partial hidden block crossing the slice boundary.
+        const text = String(raw ?? '').trimEnd();
+        let tail = text.slice(-8192);
+        if (tail.includes('<') || tail.includes('```')) {
+            tail = sanitizeProse(tail);
+            if (text.length > 8192) {
+                tail = tail.replace(/^[\s\S]*<\/(?:tableEdit|tableThink|UpdateVariable|Analysis|status_current_variable|StatusPlaceHolderImpl|status|think|thinking|thought|style|details)>/i, '');
+                if (tail.includes('```')) tail = tail.slice(tail.lastIndexOf('```') + 3);
+            }
+        }
+        tail = tail.trim().slice(-600);
+        if (tail) parts.add(tail);
+    };
+    add(latestUserText);
+    if (Array.isArray(coreChat)) {
+        for (const m of coreChat.slice(-3).reverse()) {
+            if (stopped()) break;
+            add(m?.original_mes ?? m?.mes ?? '');
+        }
+    }
+    return [...parts];
 }
 
 function _collectActiveLorebookNames(ctx) {
@@ -492,6 +509,85 @@ function _collectActiveLorebookNames(ctx) {
     return Array.from(names);
 }
 
+// Session-local normalized indexes only; never hold the host's entry/chat objects.
+const WORLD_TTL_MS = 30_000;
+const worldIndexes = new Map();
+const worldScans = new Set();
+
+/** Invalidate completed books and wake pending reads on chat/book changes. */
+export function clearWorldInfoCache() {
+    worldIndexes.clear();
+    for (const stop of worldScans) stop();
+}
+
+function _worldScope(ctx) {
+    if (!ctx) return null;
+    const id = ctx.chatId ?? ctx.getCurrentChatId?.();
+    // Without a stable id, compare references for this scan only; don't cache.
+    if (id == null || id === '') return ctx.chat ?? ctx;
+    return JSON.stringify([ctx.groupId ?? null, ctx.characterId ?? null, id]);
+}
+
+function _cachedRows(key) {
+    const hit = worldIndexes.get(key);
+    if (!hit) return null;
+    worldIndexes.delete(key);
+    if (Date.now() >= hit.expires) return null;
+    worldIndexes.set(key, hit); // LRU; hits don't extend the TTL.
+    return hit.rows;
+}
+
+function* _worldEntries(entries) {
+    if (Array.isArray(entries)) {
+        yield* entries;
+    } else {
+        // Avoid eagerly materializing a second copy of all values/getters.
+        for (const id in entries) {
+            if (Object.prototype.hasOwnProperty.call(entries, id)) yield entries[id];
+        }
+    }
+}
+
+function _indexRow(entry) {
+    if (!entry || entry.disable === true || entry.enabled === false || entry.constant === true) return null;
+    const raw = String(entry.content || '');
+    // Bound even one synchronous unit (pathological books can have huge fields).
+    const text = (raw.length > 8192 ? raw.slice(0, 4096) + '\n' + raw.slice(-4096) : raw).trim();
+    if (!text) return null;
+    const keys = (list) => Array.isArray(list)
+        ? list.slice(0, 32).map((k) => String(k || '').slice(0, 160).trim()).filter(Boolean) : [];
+    const primary = keys(entry.key);
+    const secondary = keys(entry.keysecondary);
+    const comment = String(entry.comment || entry.title || '').slice(0, 256).trim();
+    const lower = (k) => k.toLowerCase();
+    return {
+        primary: primary.map(lower), secondary: secondary.map(lower),
+        keys: primary.concat(secondary).slice(0, 8), comment, commentLower: lower(comment),
+        content: truncateText(text.slice(0, 724), 360), contentLower: lower(text),
+    };
+}
+
+function _scoreRow(row, queryLower, tokens) {
+    let score = 0;
+    for (const k of row.primary) {
+        if (queryLower.includes(k)) score += 10;
+        else if (tokens.some((t) => k.includes(t) || t.includes(k))) score += 4;
+    }
+    for (const k of row.secondary) {
+        if (queryLower.includes(k)) score += 6;
+        else if (tokens.some((t) => k.includes(t))) score += 2;
+    }
+    if (row.commentLower) {
+        if (queryLower.includes(row.commentLower)) score += 6;
+        else for (const t of tokens) if (row.commentLower.includes(t)) score += 2;
+    }
+    let hits = 0;
+    for (const t of tokens) {
+        if (row.contentLower.includes(t) && ++hits >= 6) break;
+    }
+    return score + hits;
+}
+
 /**
  * Scans all active Lorebooks (global, chat, character) including untriggered non-constant entries,
  * ranking relevance by CJK/Latin key & content overlap.
@@ -499,149 +595,112 @@ function _collectActiveLorebookNames(ctx) {
  * @param {number} maxEntries
  * @returns {Promise<Array<{ book: string, comment: string, keys: string[], content: string }>>}
  */
-export async function scanAllWorldInfo(queryText, maxEntries = 8) {
-    const ctx = getContext();
-    if (!ctx || typeof ctx.loadWorldInfo !== 'function') {
-        return [];
-    }
-    const queryRaw = String(queryText ?? '').trim();
-    if (!queryRaw) {
-        return [];
-    }
+export async function scanAllWorldInfo(queryText, maxEntries = 8, options = {}) {
+    return _scanWorld(() => [String(queryText ?? '').trim().slice(-2400)], maxEntries, options);
+}
 
-    const bookNames = _collectActiveLorebookNames(ctx);
-    if (!bookNames.length) {
-        return [];
-    }
+async function _scanWorld(makeParts, maxEntries, { signal, deadlineAt, skipWorldInfo }) {
+    const start = Date.now();
+    const remaining = Number.isFinite(deadlineAt) ? deadlineAt - start : Infinity;
+    const end = start + Math.min(900, Math.floor(remaining / 4));
+    if (skipWorldInfo || signal?.aborted || end <= start || typeof setTimeout !== 'function') return [];
 
-    const queryLower = queryRaw.toLowerCase();
-    const tokens = _tokenizeQuery(queryRaw);
-    const scored = [];
-
-    for (const bookName of bookNames) {
-        let bookData = null;
-        try {
-            bookData = await ctx.loadWorldInfo(bookName);
-        } catch {
-            continue;
-        }
-        const entriesObj = bookData?.entries;
-        if (!entriesObj || typeof entriesObj !== 'object') {
-            continue;
-        }
-        const entries = Array.isArray(entriesObj) ? entriesObj : Object.values(entriesObj);
-        for (const entry of entries) {
-            if (!entry || typeof entry !== 'object') {
-                continue;
-            }
-            if (entry.disable === true || entry.enabled === false) {
-                continue;
-            }
-            if (entry.constant === true) {
-                continue;
-            }
-            const content = String(entry.content || '').trim();
-            if (!content) {
-                continue;
-            }
-            const primaryKeys = Array.isArray(entry.key)
-                ? entry.key.map((k) => String(k || '').trim()).filter(Boolean)
-                : [];
-            const secondaryKeys = Array.isArray(entry.keysecondary)
-                ? entry.keysecondary.map((k) => String(k || '').trim()).filter(Boolean)
-                : [];
-            const comment = String(entry.comment || entry.title || '').trim();
-
-            const contentLower = content.toLowerCase();
-            const commentLower = comment.toLowerCase();
-
-            let score = 0;
-            for (const key of primaryKeys) {
-                const kl = key.toLowerCase();
-                if (kl && queryLower.includes(kl)) {
-                    score += 10;
-                } else if (kl && tokens.some((t) => kl.includes(t) || t.includes(kl))) {
-                    score += 4;
+    // Race individual host reads, not a detached scan. A late rejection is
+    // observed by race; no continuation can advance the scan after stop().
+    let cancelled = false;
+    let stop;
+    const interrupted = new Promise((resolve) => {
+        stop = () => { cancelled = true; resolve(null); };
+    });
+    const stopped = () => cancelled || signal?.aborted || Date.now() >= end;
+    const timer = setTimeout(stop, Math.max(0, end - Date.now()));
+    worldScans.add(stop);
+    try {
+        signal?.addEventListener?.('abort', stop, { once: true });
+        const ctx = getContext();
+        if (!ctx || typeof ctx.loadWorldInfo !== 'function' || stopped()) return [];
+        const scope = _worldScope(ctx);
+        const stale = () => stopped() || _worldScope(getContext()) !== scope;
+        const parts = makeParts(stopped);
+        const queryLower = parts.join('\n').toLowerCase();
+        if (!queryLower || stale()) return [];
+        const tokens = _tokenizeQuery(parts);
+        const scored = [];
+        const limit = Math.min(64, Math.max(1, Math.floor(Number(maxEntries) || 8)));
+        let sliceStart = start;
+        for (const book of _collectActiveLorebookNames(ctx)) {
+            if (stale()) return [];
+            const key = typeof scope === 'string' && scope.length + book.length <= 1024
+                ? JSON.stringify([scope, book]) : null;
+            const cached = _cachedRows(key);
+            let entries = cached;
+            if (!cached) {
+                try {
+                    const data = await Promise.race([interrupted, ctx.loadWorldInfo(book)]);
+                    if (stale()) return [];
+                    if (!data?.entries || typeof data.entries !== 'object') continue;
+                    entries = _worldEntries(data.entries);
+                } catch {
+                    continue;
                 }
             }
-            for (const key of secondaryKeys) {
-                const kl = key.toLowerCase();
-                if (kl && queryLower.includes(kl)) {
-                    score += 6;
-                } else if (kl && tokens.some((t) => kl.includes(t))) {
-                    score += 2;
+            // Cache complete indexes only. Oversized books are still streamed
+            // and scored within budget, without retaining a partial index.
+            let rows = key && !cached ? [] : null;
+            let chars = 0;
+            for (const entry of entries) {
+                if (stopped()) return [];
+                if (Date.now() - sliceStart >= 6) {
+                    await new Promise((resolve) => setTimeout(resolve, 0));
+                    if (stale()) return [];
+                    sliceStart = Date.now();
+                }
+                const row = cached ? entry : _indexRow(entry);
+                if (!row) continue;
+                if (rows) {
+                    chars += row.contentLower.length + row.comment.length
+                        + row.primary.concat(row.secondary).reduce((n, k) => n + k.length, 0);
+                    if (chars > 256_000 || rows.length >= 1024) rows = null;
+                    else rows.push(row);
+                }
+                const score = _scoreRow(row, queryLower, tokens);
+                if (score >= 2 && (scored.length < limit || score > scored[limit - 1].score)) {
+                    scored.push({ score, book, comment: row.comment, keys: row.keys.slice(), content: row.content });
+                    scored.sort((a, b) => b.score - a.score);
+                    if (scored.length > limit) scored.pop();
                 }
             }
-            if (commentLower) {
-                if (queryLower.includes(commentLower)) {
-                    score += 6;
-                } else {
-                    for (const t of tokens) {
-                        if (commentLower.includes(t)) {
-                            score += 2;
-                        }
-                    }
-                }
-            }
-            let contentHits = 0;
-            for (const t of tokens) {
-                if (contentLower.includes(t)) {
-                    contentHits++;
-                    if (contentHits >= 6) {
-                        break;
-                    }
-                }
-            }
-            score += contentHits;
-
-            if (score >= 2) {
-                scored.push({
-                    score,
-                    book: bookName,
-                    comment,
-                    keys: [...primaryKeys, ...secondaryKeys].slice(0, 8),
-                    content: truncateText(content, 360),
-                });
+            if (stale()) return [];
+            if (rows) {
+                worldIndexes.set(key, { rows, expires: Date.now() + WORLD_TTL_MS });
+                if (worldIndexes.size > 12) worldIndexes.delete(worldIndexes.keys().next().value);
             }
         }
+        return stale() ? [] : scored.map(({ score, ...hit }) => hit);
+    } catch {
+        return [];
+    } finally {
+        clearTimeout(timer);
+        worldScans.delete(stop);
+        signal?.removeEventListener?.('abort', stop);
     }
-
-    scored.sort((a, b) => b.score - a.score);
-    const limit = Math.max(1, Math.floor(Number(maxEntries) || 8));
-    return scored.slice(0, limit).map(({ book, comment, keys, content }) => ({
-        book,
-        comment,
-        keys,
-        content,
-    }));
 }
 
 /**
  * Combines all read-only ecosystem probes into a single turn snapshot.
  * @param {Array<any>} coreChat
  * @param {string} latestUserText
+ * @param {{signal?: AbortSignal, deadlineAt?: number, skipWorldInfo?: boolean, skipDatabase?: boolean}} [options]
  */
-export async function harvestEcosystemSnapshot(coreChat, latestUserText) {
+export async function harvestEcosystemSnapshot(coreChat, latestUserText, options = {}) {
     const settings = getSettings();
-    const eco = detectEcosystem();
-    const dbTableText = readDatabaseTableText(eco);
+    const eco = detectEcosystem(options);
+    const dbTableText = options.skipDatabase ? '' : readDatabaseTableText(eco);
     const mvuText = readMvuStatData();
     const guidedText = readGuidedInstructions();
-
-    let worldInfoHits = [];
-    if (settings.scanUntriggeredWorldInfo) {
-        const recentParts = [String(latestUserText ?? '')];
-        if (Array.isArray(coreChat) && coreChat.length > 0) {
-            const tail = coreChat.slice(-3);
-            for (const m of tail) {
-                const text = sanitizeProse(m?.original_mes ?? m?.mes ?? '');
-                if (text) {
-                    recentParts.push(truncateText(text, 600));
-                }
-            }
-        }
-        worldInfoHits = await scanAllWorldInfo(recentParts.join('\n'), 8);
-    }
+    const worldInfoHits = settings.scanUntriggeredWorldInfo && !options.skipWorldInfo
+        ? await _scanWorld((stop) => _recentQuery(coreChat, latestUserText, stop), 8, options)
+        : [];
 
     const inlineFormatRequired = Boolean(eco.stMemoryEnhancement.inlineWrite || eco.mvu.hasStatData);
     const shouldYieldDirector = Boolean(eco.steppedThinking.enabled && settings.autoYieldSteppedThinking);

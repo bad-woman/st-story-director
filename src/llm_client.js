@@ -1174,8 +1174,8 @@ async function _dispatchStRequest(
 
         return await ctx.ChatCompletionService.processRequest(
             reqData,
-            { extractData: false },
-            true,
+            {},
+            false,
             signal,
         );
     }
@@ -1255,6 +1255,7 @@ async function _postCustomChatCompletion(endpoint, apiKey, bodyObj, mergedSignal
 }
 
 async function _callCustomApiStructured({
+    singleAttempt = false,
     apiId,
     modelOverride,
     messages,
@@ -1372,7 +1373,7 @@ async function _callCustomApiStructured({
             NON_RETRYABLE_STATUS_SET.has(primaryRes.status) ||
             NON_RETRYABLE_ERROR_RE.test(String(primaryError || ''));
 
-        if (primaryNonRetryable) {
+        if (singleAttempt || primaryNonRetryable || mergedSignal.aborted) {
             return {
                 ok: false,
                 data: null,
@@ -1523,10 +1524,11 @@ export async function callStructuredSubagent({
     toolDescription = 'Submit the structured backstage brief.',
     toolSchema = { type: 'object', properties: {}, required: [] },
     fallbackJsonSchemaName,
+    singleAttempt = false,
 }) {
     const startTime = Date.now();
     const choice = String(profileChoice || 'inherit').trim();
-    const safeMaxTokens = Math.max(2048, Math.floor(Number(maxTokens) || 2048));
+    const safeMaxTokens = Math.max(128, Math.floor(Number(maxTokens) || 2048));
     const cleanModelOverride = String(modelOverride ?? '').trim();
     const cleanEffort = String(reasoningEffort ?? '').trim();
     const { routeLabel, resolvedModel } = _resolveRouteMeta(choice, cleanModelOverride);
@@ -1534,6 +1536,7 @@ export async function callStructuredSubagent({
     // Branch A: Direct custom OpenAI-compatible API.
     if (choice.startsWith('custom:')) {
         return await _callCustomApiStructured({
+            singleAttempt,
             apiId: choice.slice('custom:'.length).trim(),
             modelOverride: cleanModelOverride,
             messages,
@@ -1631,7 +1634,7 @@ export async function callStructuredSubagent({
         }
 
         // Do not retry on auth, rate-limit/quota errors, or aborts.
-        if (mergedSignal.aborted || NON_RETRYABLE_ERROR_RE.test(String(primaryError || ''))) {
+        if (singleAttempt || mergedSignal.aborted || NON_RETRYABLE_ERROR_RE.test(String(primaryError || ''))) {
             return {
                 ok: false,
                 data: null,

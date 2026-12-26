@@ -1,6 +1,6 @@
-export const EXT_KEY = 'st_story_director';
-export const EXT_PROMPT_KEY = 'st_story_director_brief';
-export const EXT_DISPLAY_NAME = '剧情导演助手';
+export const EXT_KEY = 'st_story_director_fast_signal';
+export const EXT_PROMPT_KEY = 'st_story_director_fast_signal_brief';
+export const EXT_DISPLAY_NAME = '剧情导演助手 · 分席盲演';
 
 export const ALLOWED_INTERCEPT_TYPES = new Set([
     '',
@@ -27,6 +27,12 @@ export const DEFAULT_SETTINGS = Object.freeze({
     role2ModelOverride: '',
     role2RotateEvery: 0,
     role2ReasoningEffort: '',
+    // Fast Signal: one compact, non-literary signal pass before the heavy writer.
+    fastSignalMode: 'stage',
+    fastSignalMaxContextChars: 1800,
+    stagePlacement: 'auto',
+    fastSignalMaxChars: 1200,
+    fastSignalHardTimeoutMs: 6000,
     enableContextDetox: false,
     detoxKeepRecent: 4,
     detoxBatchStep: 5,
